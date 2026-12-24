@@ -1,15 +1,17 @@
 // main.js — The Lantern Vale: game state and the main loop. You are the
 // vale's courier: walk or ride the wind cart between village, farm, lake,
-// lighthouse, ruins and shrine, deliver six parcels, gather star shards,
-// and light the Ember Beacon. Keyboard + mouse, no network, no assets.
+// lighthouse, ruins and shrine, deliver five parcels, gather star shards,
+// read the signposts, and light the Ember Beacon. Keyboard + mouse,
+// no network, no assets. The camera leads the courier's motion a little,
+// so the road ahead is framed before you reach it.
 
-import { WORLD, LANDMARKS, heightAt, onRoad, buildProps, SHARDS } from './world.js';
+import { WORLD, LANDMARKS, heightAt, onRoad, slopeAt, buildProps, SHARDS } from './world.js';
 import { newQuestState, questTarget, talkTo, lightBeacon } from './quests.js';
 import { makeNpcs, updateNpcs, makeDeer, updateDeer, makeBirds, updateBirds, spawnFireflies } from './entities.js';
 import { renderWorld } from './render.js';
 import { drawHud, drawBigMap, drawTitle, drawPause, drawWin } from './hud.js';
 import { makeInput } from './input.js';
-import { initAudio, toggleMute, sfx } from './audio.js';
+import { initAudio, toggleMute, setRain, sfx } from './audio.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -48,6 +50,7 @@ const S = {
   quest: newQuestState(),
   questTarget: null,
   carrying: false,
+  beaconLit: false,
   player: { x: 2, z: 30, y: 0, vy: 0, yaw: Math.PI, walk: 0, moving: false, grounded: true },
   cart: { x: 7.5, z: 26, yaw: -0.4, wheel: 0, speed: 0 },
   riding: false,
@@ -57,7 +60,7 @@ const S = {
   prompt: null, dialogue: null, toast: null, waypoint: null,
   discovered: new Set(['village']),
   titleButton: null,
-  stepTimer: 0,
+  stepTimer: 0, birdTimer: 6, deerToastAt: -99, smokeTimer: 0,
 };
 S.player.y = heightAt(S.player.x, S.player.z);
 S.questTarget = questTarget(S.quest);
@@ -78,6 +81,17 @@ function burst(x, y, z, color, n = 22, speed = 3.2) {
     });
   }
 }
+function dust(x, z, n = 8, color = '#d9c8a8') {
+  for (let i = 0; i < n; i++) {
+    S.particles.push({
+      x: x + (Math.random() - 0.5) * 1.4, z: z + (Math.random() - 0.5) * 1.4,
+      y: heightAt(x, z) + 0.4,
+      vx: (Math.random() - 0.5) * 1.6, vy: 0.7 + Math.random(),
+      vz: (Math.random() - 0.5) * 1.6,
+      life: 0.7, size: 1.1, color, kind: 'dust',
+    });
+  }
+}
 
 function resetGame() {
   S.quest = newQuestState();
@@ -92,6 +106,8 @@ function resetGame() {
   S.beaconLit = false;
   S.timeOfDay = 0.44;
   S.elapsed = 0;
+  S.weather = 'clear';
+  setRain(false);
   S.discovered = new Set(['village']);
   S.dialogue = null;
   S.waypoint = null;
@@ -118,11 +134,10 @@ const input = makeInput(canvas, {
       return;
     }
     if (S.mode !== 'play') return;
-    // Click the ground to drop a waypoint: march a ray from the camera
-    // through the click until it meets the terrain.
     const hit = groundHit(e.clientX, e.clientY);
     if (hit) {
       S.waypoint = hit;
+      sfx.waypoint();
       toast('⚑ Waypoint set — follow the flag');
     }
   },
@@ -148,7 +163,6 @@ function groundHit(sx, sy) {
 function startGame() {
   initAudio();
   S.mode = 'play';
-  // Leave the title orbit behind: morning light, camera behind the courier.
   S.timeOfDay = 0.44;
   S.camera = { yaw: 0.15, pitch: 0.34, dist: 19 };
   S.focus = { x: S.player.x, y: S.player.y + 2.2, z: S.player.z };
@@ -166,7 +180,12 @@ function nearestInteractable() {
     if (d < bestD) { bestD = d; best = { kind: 'npc', npc, label: `E — talk to ${npc.name}` }; }
   }
   const cartD = Math.hypot(S.cart.x - p.x, S.cart.z - p.z);
-  if (cartD < bestD) best = { kind: 'cart', label: 'E — ride the wind cart' };
+  if (cartD < bestD) { bestD = cartD; best = { kind: 'cart', label: 'E — ride the wind cart' }; }
+  for (const prop of S.props) {
+    if (prop.kind !== 'signpost') continue;
+    const d = Math.hypot(prop.x - p.x, prop.z - p.z);
+    if (d < bestD) { bestD = d; best = { kind: 'signpost', prop, label: 'E — read the signpost' }; }
+  }
   const beaconD = Math.hypot(-66 - p.x, -60 - p.z);
   if (beaconD < 5.2 && S.quest.phase === 'beacon') {
     best = { kind: 'beacon', label: 'E — light the Ember Beacon 🔥' };
@@ -183,13 +202,16 @@ function interact() {
     S.dialogue = { speaker: event.speaker, line: event.line };
     S.questTarget = questTarget(S.quest);
     S.carrying = S.quest.phase === 'carry';
-    if (event.kind === 'pickup') { sfx.talk(); toast('✉ Parcel picked up'); }
+    if (event.kind === 'pickup') { sfx.talk(); toast(`✉ Picked up ${event.item}`); }
     else if (event.kind === 'deliver') {
       sfx.deliver();
       toast(`✉ Delivered! +${event.coins} 🪙`);
       burst(hit.npc.x, heightAt(hit.npc.x, hit.npc.z) + 3, hit.npc.z, '#ffd166', 30);
     } else sfx.talk();
     statusEl.textContent = `${event.speaker}: ${event.line}`;
+  } else if (hit.kind === 'signpost') {
+    S.dialogue = { speaker: '🪧 Signpost', line: hit.prop.label + '. Roads are faster than fields; the wind cart is faster still.' };
+    sfx.talk();
   } else if (hit.kind === 'cart') {
     S.riding = true;
     S.player.x = S.cart.x; S.player.z = S.cart.z;
@@ -201,6 +223,7 @@ function interact() {
     S.player.x = S.cart.x + side[0] * 3;
     S.player.z = S.cart.z + side[1] * 3;
     S.player.y = heightAt(S.player.x, S.player.z);
+    dust(S.player.x, S.player.z, 6);
     sfx.mount();
   } else if (hit.kind === 'beacon') {
     if (lightBeacon(S.quest)) {
@@ -222,6 +245,7 @@ function collide(x, z, radius) {
   for (const p of S.props) {
     if (!p.r || p.kind === 'cart') continue;
     const dx = nx - p.x, dz = nz - p.z;
+    if (Math.abs(dx) > 8 || Math.abs(dz) > 8) continue;   // cheap reject
     const d = Math.hypot(dx, dz);
     const min = p.r + radius;
     if (d > 0.001 && d < min) {
@@ -239,7 +263,6 @@ function updateMovement(dt) {
   if (sprinting) S.stamina = Math.max(0, S.stamina - dt * 0.32);
   else S.stamina = Math.min(1, S.stamina + dt * 0.16);
 
-  // Camera-relative wish direction.
   const fwdX = Math.sin(S.camera.yaw), fwdZ = -Math.cos(S.camera.yaw);
   const rightX = Math.cos(S.camera.yaw), rightZ = Math.sin(S.camera.yaw);
   const wishX = fwdX * axes.f + rightX * axes.r;
@@ -257,8 +280,9 @@ function updateMovement(dt) {
       cart.yaw += dy * Math.min(1, dt * 2.6);
     }
     const roadBonus = onRoad(cart.x, cart.z) ? 1.18 : 0.82;
-    const vx = Math.sin(cart.yaw) * cart.speed * roadBonus;
-    const vz = Math.cos(cart.yaw) * cart.speed * roadBonus;
+    const uphill = Math.max(0.55, 1 - slopeAt(cart.x, cart.z) * 0.35);
+    const vx = Math.sin(cart.yaw) * cart.speed * roadBonus * uphill;
+    const vz = Math.cos(cart.yaw) * cart.speed * roadBonus * uphill;
     const [nx, nz] = collide(cart.x + vx * dt, cart.z + vz * dt, 1.5);
     cart.x = nx; cart.z = nz;
     cart.wheel += cart.speed * dt * 0.95;
@@ -267,18 +291,17 @@ function updateMovement(dt) {
     p.moving = cart.speed > 1;
     p.y = heightAt(p.x, p.z) + 1.15;
     if (cart.speed > 6 && Math.random() < dt * 22) {
-      S.particles.push({
-        x: cart.x - Math.sin(cart.yaw) * 2, z: cart.z - Math.cos(cart.yaw) * 2,
-        y: heightAt(cart.x, cart.z) + 0.5,
-        vx: (Math.random() - 0.5) * 1.4, vy: 0.8 + Math.random(),
-        vz: (Math.random() - 0.5) * 1.4,
-        life: 0.8, size: 1.1, color: '#d9c8a8', kind: 'dust',
-      });
+      dust(cart.x - Math.sin(cart.yaw) * 2, cart.z - Math.cos(cart.yaw) * 2, 1);
     }
   } else {
     p.moving = axes.active;
     if (axes.active) {
-      p.yaw = Math.atan2(wishX, wishZ);
+      // Turn smoothly toward the wish direction: movement has weight.
+      const targetYaw = Math.atan2(wishX, wishZ);
+      let dy = targetYaw - p.yaw;
+      while (dy > Math.PI) dy -= Math.PI * 2;
+      while (dy < -Math.PI) dy += Math.PI * 2;
+      p.yaw += dy * Math.min(1, dt * 11);
       const groundY = heightAt(p.x, p.z);
       const inWater = groundY < WORLD.waterY;
       const slope = Math.abs(heightAt(p.x + wishX * 2, p.z + wishZ * 2) - groundY);
@@ -290,53 +313,71 @@ function updateMovement(dt) {
       p.x = nx; p.z = nz;
       p.walk += dt * (sprinting ? 13 : 10);
       if (inWater && Math.random() < dt * 5) sfx.splash();
+      if (sprinting && p.grounded && Math.random() < dt * 9) dust(p.x, p.z, 1);
     }
-    // Jump and gravity, landing back on the terrain.
     if (input.consume(' ') && p.grounded) {
       p.vy = 8.6;
       p.grounded = false;
+      sfx.jump();
     }
     const groundY = heightAt(p.x, p.z);
     if (!p.grounded) {
       p.vy -= 24 * dt;
       p.y += p.vy * dt;
-      if (p.y <= groundY) { p.y = groundY; p.vy = 0; p.grounded = true; }
+      if (p.y <= groundY) {
+        p.y = groundY; p.vy = 0; p.grounded = true;
+        dust(p.x, p.z, 7);
+        sfx.land();
+      }
     } else {
       p.y = groundY;
     }
   }
 
-  // Footsteps / wheel rumble.
   S.stepTimer -= dt;
   if (p.moving && S.stepTimer <= 0) {
     sfx.step(S.riding);
     S.stepTimer = S.riding ? 0.34 : 0.3;
   }
 
-  // Star shard pickups.
   for (const sh of S.shards) {
     if (sh.taken) continue;
     if (Math.hypot(sh.x - p.x, sh.z - p.z) < 2.6) {
       sh.taken = true;
       S.shardsTaken += 1;
       S.quest.coins += 8;
-      sfx.pickup();
-      toast(`✦ Star shard found! ${S.shardsTaken}/${S.shards.length}  +8 🪙`);
+      sfx.shard(S.shardsTaken);
+      toast(`✦ Star shard ${S.shardsTaken}/${S.shards.length} — ${sh.hint}  +8 🪙`);
       burst(sh.x, sh.y + 2.4, sh.z, '#ffe27a', 34, 4);
     }
   }
-  // Landmark discovery.
   for (const lm of LANDMARKS) {
     if (!S.discovered.has(lm.id) && Math.hypot(lm.x - p.x, lm.z - p.z) < 23) {
       S.discovered.add(lm.id);
       sfx.discover();
-      toast(`${lm.icon} Discovered ${lm.name}`);
+      toast(`${lm.icon} ${lm.name} — ${lm.blurb}`);
     }
   }
   if (S.waypoint && Math.hypot(S.waypoint.x - p.x, S.waypoint.z - p.z) < 3) {
     S.waypoint = null;
+    sfx.waypoint();
     toast('⚑ Waypoint reached');
   }
+}
+
+// Chimney smoke: a few houses breathe soft puffs into the morning.
+function updateSmoke(dt) {
+  S.smokeTimer -= dt;
+  if (S.smokeTimer > 0 || S.particles.length > 240) return;
+  S.smokeTimer = 0.5;
+  const houses = S.props.filter((p) => p.kind === 'house' || p.kind === 'hall');
+  const h = houses[Math.floor(Math.random() * houses.length)];
+  if (!h || Math.hypot(h.x - S.player.x, h.z - S.player.z) > 90) return;
+  S.particles.push({
+    x: h.x + 1.2, z: h.z, y: h.y + 6 * h.s,
+    vx: 0.35, vy: 0.85, vz: 0.1,
+    life: 2.6, size: 1.5, color: 'rgba(240,240,245,0.55)', kind: 'smoke',
+  });
 }
 
 // --- screenshot staging ---------------------------------------------------------
@@ -347,13 +388,18 @@ function applyShot(name) {
   S.t = 12.5;
   S.discovered = new Set(LANDMARKS.map((l) => l.id));
   if (name === 'cover') {
-    // On the road south of the village, looking north-west: courier and
-    // cart in the foreground, village and market mid-frame, Ember Peak
-    // and its shrine on the horizon, quest card and minimap live.
+    // Courier centre-frame with the wind cart foreground-right, looking
+    // north-west up the harbor road so Lantern Village sits centred
+    // behind them and the snow peak rises over its left shoulder.
+    // Yaw -0.38 aims the camera axis almost exactly at the village
+    // (0, 16) from this spot; the slightly longer, higher camera keeps
+    // both figures clear of the quest card. buildProps() keeps tall
+    // scatter out of this sightline (see the cover clearing there), so
+    // no roadside pine can fill the centre of the frame.
     S.player.x = 14; S.player.z = 52; S.player.yaw = -0.5;
     S.player.y = heightAt(14, 52);
     S.cart.x = 19; S.cart.z = 56; S.cart.yaw = 0.85;
-    S.camera = { yaw: -0.42, pitch: 0.27, dist: 17.5 };
+    S.camera = { yaw: -0.38, pitch: 0.3, dist: 20 };
     S.timeOfDay = 0.45;
     S.quest.step = 0; S.quest.phase = 'carry'; S.carrying = true;
     S.quest.coins = 24; S.shardsTaken = 2;
@@ -366,23 +412,23 @@ function applyShot(name) {
     S.quest.step = 0; S.quest.phase = 'carry'; S.carrying = true;
     S.mode = 'map';
   } else if (name === 'cart') {
-    // Riding the wind cart up the Sunfield road toward the windmill.
+    // Riding the wind cart up the Sunfield road; camera lifted and pulled
+    // back so no single pine fills the frame, windmill on the horizon.
     S.cart.x = 31; S.cart.z = -30; S.cart.yaw = Math.atan2(0.45, -0.89);
-    S.cart.wheel = 2.2;
+    S.cart.wheel = 2.2; S.cart.speed = 16;
     S.player.x = 31; S.player.z = -30; S.player.yaw = S.cart.yaw;
     S.riding = true;
-    S.camera = { yaw: 0.32, pitch: 0.28, dist: 20 };
+    S.camera = { yaw: 0.5, pitch: 0.34, dist: 23 };
     S.timeOfDay = 0.6;
     S.quest.step = 1; S.quest.phase = 'carry'; S.carrying = true;
     S.quest.coins = 38; S.quest.deliveries = 1; S.shardsTaken = 4;
   } else if (name === 'beacon') {
-    // Dusk at the shrine, beacon lit, the whole vale glowing below.
     S.player.x = -61; S.player.z = -57; S.player.yaw = -1.9;
     S.player.y = heightAt(-61, -57);
     S.cart.x = -54; S.cart.z = -50; S.cart.yaw = 2.2;
-    // From the east, looking west into the sunset: courier, lit beacon
-    // and shrine tower in one frame, fireflies over the vale behind.
-    S.camera = { yaw: -1.62, pitch: 0.16, dist: 21 };
+    // Wider and a touch higher than the first build, so shrine, beacon
+    // flame and courier share the frame instead of a grey slope.
+    S.camera = { yaw: -1.62, pitch: 0.24, dist: 25 };
     S.shotFocus = { x: -64.5, y: heightAt(-64.5, -59) + 2.6, z: -59 };
     S.timeOfDay = 0.815;
     S.quest.phase = 'done'; S.quest.deliveries = 5; S.quest.coins = 132;
@@ -393,7 +439,7 @@ function applyShot(name) {
       const x = -63 + (Math.sin(i * 12.9) * 16), z = -56 + (Math.cos(i * 7.7) * 16);
       S.particles.push({
         x, z, y: heightAt(x, z) + 1 + (i % 5) * 0.7,
-        vx: 0, vy: 0.1, vz: 0, life: 3, size: 0.7, color: '#ffe98a', kind: 'firefly',
+        vx: 0, vy: 0.1, vz: 0, life: 3, size: 0.7, color: '#ffe98a', kind: 'firefly', seed: i,
       });
     }
   }
@@ -421,7 +467,6 @@ function frame(now) {
   if (shotName) dt = 0;                    // frozen moment for screenshots
   S.t += dt;
 
-  // Mode keys.
   if (input.consume('enter')) {
     if (S.mode === 'title') startGame();
     else if (S.mode === 'win') S.mode = 'play';
@@ -446,13 +491,19 @@ function frame(now) {
   if (playing) {
     S.elapsed += dt;
     updateMovement(dt);
-    // A full day lasts seven minutes; weather turns every few minutes.
-    S.timeOfDay = (S.timeOfDay + dt / 420) % 1;
+    S.timeOfDay = (S.timeOfDay + dt / 420) % 1;      // seven-minute day
     S.weatherTimer -= dt;
     if (S.weatherTimer <= 0) {
       S.weather = S.weather === 'rain' ? 'clear' : (Math.random() < 0.4 ? 'rain' : 'clear');
       S.weatherTimer = S.weather === 'rain' ? 38 : 130 + Math.random() * 90;
+      setRain(S.weather === 'rain');
       if (S.weather === 'rain') toast('🌧 A shower sweeps the vale');
+    }
+    // Occasional birdsong on clear days.
+    S.birdTimer -= dt;
+    if (S.birdTimer <= 0) {
+      S.birdTimer = 7 + Math.random() * 11;
+      if (S.weather === 'clear' && S.timeOfDay > 0.3 && S.timeOfDay < 0.8) sfx.birdsong();
     }
     const hit = S.dialogue || shotName ? null : nearestInteractable();
     S.prompt = hit ? hit.label : null;
@@ -460,17 +511,23 @@ function frame(now) {
     S.prompt = null;
   }
 
-  // The living world keeps moving behind title, map and pause alike.
   if (dt > 0) {
-    updateNpcs(S.npcs, dt, S.t, S.questTarget?.id);
-    updateDeer(S.deer, dt, S.player);
+    updateNpcs(S.npcs, dt, S.t, S.questTarget?.id, S.player);
+    const fled = updateDeer(S.deer, dt, S.player);
+    if (fled > 0 && S.mode === 'play' && S.t - S.deerToastAt > 25) {
+      S.deerToastAt = S.t;
+      sfx.deerBolt();
+      toast('🦌 The deer bolt!');
+    }
     updateBirds(S.birds, dt, S.t);
     const night = S.timeOfDay > 0.84 || S.timeOfDay < 0.27;
     if (night && S.mode === 'play') spawnFireflies(S.particles, S.player, dt);
+    if (!night) updateSmoke(dt);
     for (const pt of S.particles) {
       pt.life -= dt;
       pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.z += pt.vz * dt;
       if (pt.kind === 'spark') pt.vy -= 5.5 * dt;
+      if (pt.kind === 'smoke') { pt.size += dt * 0.9; pt.vy *= (1 - dt * 0.3); }
       if (pt.kind === 'firefly') {
         pt.x += Math.sin(S.t * 2.4 + pt.z) * dt * 0.9;
         pt.y += Math.cos(S.t * 3.1 + pt.x) * dt * 0.5;
@@ -480,7 +537,6 @@ function frame(now) {
     if (S.toast) S.toast.life -= dt;
   }
 
-  // Camera focus: the courier in play, a slow village orbit on the title.
   if (S.mode === 'title') {
     S.camera.yaw = 0.55 + Math.sin(S.t * 0.07) * 0.85;
     S.camera.pitch = 0.36;
@@ -488,16 +544,18 @@ function frame(now) {
     S.focus = { x: 0, y: heightAt(0, 16) + 3, z: 16 };
     S.timeOfDay = 0.72 + Math.sin(S.t * 0.05) * 0.05;   // golden hour
   } else if (!shotName) {
+    // Lead the focus toward where the courier is heading, more when
+    // riding fast, so landmarks ahead stay framed.
+    const lead = S.riding ? Math.min(7, S.cart.speed * 0.32) : (S.player.moving ? 2.2 : 0);
     const target = {
-      x: S.player.x,
+      x: S.player.x + Math.sin(S.player.yaw) * lead,
       y: (S.riding ? heightAt(S.cart.x, S.cart.z) + 2.6 : S.player.y + 2.2),
-      z: S.player.z,
+      z: S.player.z + Math.cos(S.player.yaw) * lead,
     };
     const k = Math.min(1, dt * 7 + 0.001);
     S.focus.x += (target.x - S.focus.x) * k;
     S.focus.y += (target.y - S.focus.y) * k;
     S.focus.z += (target.z - S.focus.z) * k;
-    // Keep the camera out of the hillside.
     const camGround = heightAt(
       S.focus.x - Math.sin(S.camera.yaw) * S.camera.dist,
       S.focus.z + Math.cos(S.camera.yaw) * S.camera.dist);

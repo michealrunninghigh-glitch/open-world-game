@@ -2,6 +2,8 @@
 // Copies game/ and screenshots/ beside this file into /output (or
 // $MAKEFUN_OUTPUT_DIR outside the grader) and writes dossier.json with
 // the kit's vendored buildDossier, byte for byte as the scorer rebuilds it.
+// The copy is whole-tree and deterministic: same repository in, same
+// bytes out, on both grader runs.
 //
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
@@ -29,8 +31,9 @@ const caps = {
   game_path_max_bytes: 1000,
 };
 try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-  console.log('dossier.json written to', out);
+  const dossier = buildDossier(out, caps);
+  writeFileSync(join(out, 'dossier.json'), dossier);
+  console.log('dossier.json written to', out, `(${dossier.length} chars)`);
 } catch (err) {
   console.error('main.ts: no dossier.json written:', err instanceof Error ? err.message : err);
   process.exitCode = 1;

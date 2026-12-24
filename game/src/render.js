@@ -1,7 +1,9 @@
 // render.js — a small software 3D renderer on Canvas2D: painter-sorted
-// polygons, a day/night palette, fog, and every building, tree and
-// character built from boxes, prisms and cones. No assets, no library:
-// the whole vale is procedural geometry with one coherent palette.
+// polygons, a day/night palette, fog, distant mountain silhouettes, and
+// every building, tree and character built from boxes, prisms and cones.
+// No assets, no library: the whole vale is procedural geometry with one
+// coherent palette. Small scatter is culled by distance long before the
+// fog would hide it, so the polygon count stays friendly.
 
 import { WORLD, heightAt, roadDistance, terrainColor, LANDMARKS } from './world.js';
 
@@ -44,7 +46,8 @@ export function skyAt(t) {
   return skyAt(0);
 }
 
-// Terrain quads are built once: position + base colour (road painted in).
+// Terrain quads are built once: position + base colour (road painted in
+// with a pale worn edge, so the route reads as a ribbon at distance).
 let terrainQuads = null;
 function buildTerrain() {
   terrainQuads = [];
@@ -54,15 +57,19 @@ function buildTerrain() {
       const corners = [[x, z], [x + step, z], [x + step, z + step], [x, z + step]];
       const pts = corners.map(([cx, cz]) => [cx, heightAt(cx, cz), cz]);
       const cx = x + step / 2, cz = z + step / 2;
-      let col = terrainColor(cx, cz, heightAt(cx, cz));
+      const ch = heightAt(cx, cz);
+      let col = terrainColor(cx, cz, ch);
       const rd = roadDistance(cx, cz);
-      if (rd < 2.7 && heightAt(cx, cz) > 0.5) {
-        const w = Math.min(1, (2.7 - rd) / 1.3);
-        col = mix(col, [0.78, 0.64, 0.44], w * 0.92);       // packed-dirt road
+      if (rd < 3.6 && ch > 0.5) {
+        const edge = Math.min(1, (3.6 - rd) / 1.1);
+        col = mix(col, [0.85, 0.74, 0.54], edge * 0.55);          // worn verge
       }
-      // Slope shading baked in so hills read even at noon.
+      if (rd < 2.7 && ch > 0.5) {
+        const w = Math.min(1, (2.7 - rd) / 1.3);
+        col = mix(col, [0.78, 0.64, 0.44], w * 0.92);             // packed-dirt road
+      }
       const slope = Math.abs(pts[0][1] - pts[2][1]) + Math.abs(pts[1][1] - pts[3][1]);
-      const shade = Math.max(0.72, 1 - slope * 0.045);
+      const shade = Math.max(0.7, 1 - slope * 0.045);
       terrainQuads.push({ pts, col: col.map((v) => v * shade), cx, cz });
     }
   }
@@ -73,7 +80,6 @@ export function renderWorld(ctx, W, H, S) {
   const sky = skyAt(S.timeOfDay);
   const night = 1 - Math.min(1, Math.max(0, (sky.ambient - 0.3) / 0.45));
 
-  // --- sky, sun, moon, stars, clouds -------------------------------------
   const grad = ctx.createLinearGradient(0, 0, 0, H * 0.72);
   grad.addColorStop(0, css(sky.top));
   grad.addColorStop(1, css(sky.horizon));
@@ -104,6 +110,24 @@ export function renderWorld(ctx, W, H, S) {
     return [W / 2 + (cx / cz) * focal, H / 2 - (cy / cz) * focal, cz];
   }
 
+  // Distant mountain silhouettes: a ring of peaks beyond the playable
+  // vale, tinted by the sky, so every horizon has somewhere to go.
+  const ridgeCol = mix(sky.fog, sky.top, 0.45);
+  ctx.fillStyle = css(ridgeCol, 0.85);
+  ctx.beginPath();
+  let ridgeStarted = false;
+  for (let i = 0; i <= 72; i++) {
+    const a = (i / 72) * Math.PI * 2;
+    const r = 330 + Math.sin(a * 5 + 1.3) * 46;
+    const peak = 34 + (0.5 + 0.5 * Math.sin(a * 9 + 4)) * 52 + (0.5 + 0.5 * Math.sin(a * 23)) * 18;
+    const s = project([eye[0] + Math.cos(a) * r, peak, eye[2] + Math.sin(a) * r]);
+    if (!s) { ridgeStarted = false; continue; }
+    if (!ridgeStarted) { ctx.moveTo(s[0], H * 0.78); ridgeStarted = true; }
+    ctx.lineTo(s[0], Math.min(s[1], H * 0.78));
+  }
+  ctx.lineTo(W, H * 0.78); ctx.lineTo(0, H * 0.78);
+  ctx.closePath(); ctx.fill();
+
   // Sun travels east→west; its warmth tints every lit face.
   const sunAngle = (S.timeOfDay - 0.25) * Math.PI * 2;
   const sunDir = [Math.cos(sunAngle), Math.max(0.12, Math.sin(sunAngle)), -0.35];
@@ -120,7 +144,6 @@ export function renderWorld(ctx, W, H, S) {
       ctx.fillRect(sx, sy, 2, 2);
     }
     ctx.globalAlpha = 1;
-    // Moon opposite the sun.
     const moon = project([eye[0] - sun[0] * 400, eye[1] + 190, eye[2] - sun[2] * 400]);
     if (moon) {
       ctx.fillStyle = '#eef2ff';
@@ -139,7 +162,6 @@ export function renderWorld(ctx, W, H, S) {
     ctx.fillStyle = '#fff6dd';
     ctx.beginPath(); ctx.arc(sunScreen[0], sunScreen[1], 21, 0, 7); ctx.fill();
   }
-  // Drifting clouds: soft ellipses that parallax against the horizon.
   ctx.fillStyle = `rgba(255,255,255,${0.34 * (1 - night * 0.8)})`;
   for (let i = 0; i < 9; i++) {
     const cx = (((i * 331 + S.t * (2.2 + i * 0.35)) % (W + 420)) - 210);
@@ -169,8 +191,6 @@ export function renderWorld(ctx, W, H, S) {
     return n.map((x) => x / len);
   }
   function addPoly(pts, col, opts = {}) {
-    // Forward depth of the centroid: painter order and frustum culling
-    // in one dot product, no per-vertex hypot.
     let cx = 0, cy = 0, cz = 0;
     for (const p of pts) { cx += p[0]; cy += p[1]; cz += p[2]; }
     const inv = 1 / pts.length;
@@ -181,7 +201,6 @@ export function renderWorld(ctx, W, H, S) {
   }
   const rotY = (x, z, a) => [x * Math.cos(a) - z * Math.sin(a), x * Math.sin(a) + z * Math.cos(a)];
 
-  // A box with per-face colours; the workhorse for buildings and bodies.
   function addBox(cx, cy, cz, w, h, d, yaw, col, topCol) {
     const c = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([sx, sz]) => {
       const [rx, rz] = rotY(sx * w / 2, sz * d / 2, yaw);
@@ -192,11 +211,9 @@ export function renderWorld(ctx, W, H, S) {
     addPoly([top[3], top[2], top[1], top[0]], topCol || col);
     for (let i = 0; i < 4; i++) {
       const j = (i + 1) % 4;
-      const side = mix(col, [0, 0, 0], i % 2 ? 0.12 : 0);
-      addPoly([bot[i], bot[j], top[j], top[i]], side);
+      addPoly([bot[i], bot[j], top[j], top[i]], mix(col, [0, 0, 0], i % 2 ? 0.12 : 0));
     }
   }
-  // A pitched roof prism, ridge along local x.
   function addRoof(cx, cy, cz, w, h, d, yaw, col) {
     const local = [
       [-w / 2, 0, -d / 2], [w / 2, 0, -d / 2], [w / 2, 0, d / 2], [-w / 2, 0, d / 2],
@@ -209,8 +226,10 @@ export function renderWorld(ctx, W, H, S) {
     addPoly([local[2], local[3], local[4], local[5]], mix(col, [0, 0, 0], 0.16));
     addPoly([local[1], local[2], local[5]], mix(col, [1, 1, 1], 0.08));
     addPoly([local[3], local[0], local[4]], mix(col, [0, 0, 0], 0.08));
+    // Ridge beam: a pale cap line so roofs read as built, not folded.
+    addBox(cx, cy + h - 0.06, cz, w * 1.02, 0.16, 0.34, yaw, mix(col, [1, 1, 1], 0.22));
   }
-  function addCone(cx, cy, cz, r, h, col, sides = 7, glow = false) {
+  function addCone(cx, cy, cz, r, h, col, sides = 7, glow = false, alpha = 1) {
     const apex = [cx, cy + h, cz];
     for (let i = 0; i < sides; i++) {
       const a1 = (i / sides) * Math.PI * 2, a2 = ((i + 1) / sides) * Math.PI * 2;
@@ -218,7 +237,7 @@ export function renderWorld(ctx, W, H, S) {
         [cx + Math.cos(a1) * r, cy, cz + Math.sin(a1) * r],
         [cx + Math.cos(a2) * r, cy, cz + Math.sin(a2) * r],
         apex,
-      ], mix(col, [0, 0, 0], (i % 2) * 0.14), { glow });
+      ], mix(col, [0, 0, 0], (i % 2) * 0.14), { glow, alpha });
     }
   }
   function addCylinder(cx, cy, cz, r, h, col, sides = 9, topR = null) {
@@ -249,21 +268,22 @@ export function renderWorld(ctx, W, H, S) {
     addPoly(pts, [0.05, 0.08, 0.05], { alpha: alpha * (1 - night * 0.6), normal: [0, 1, 0] });
   }
 
-  // Terrain + water.
+  // Terrain + water, with a breathing foam ring at each shoreline.
   for (const q of terrainQuads) {
-    const d = Math.hypot(q.cx - eye[0], q.cz - eye[2]);
-    if (d > 215) continue;
+    if (Math.hypot(q.cx - eye[0], q.cz - eye[2]) > 215) continue;
     addPoly(q.pts, q.col, { normal: [0, 1, 0] });
   }
   const waterCol = mix(rgb('#2e7fb8'), sky.horizon, 0.35);
   const sparkle = 0.5 + 0.5 * Math.sin(S.t * 1.6);
-  // Lake disc and southern sea, as flat fans just above the basin floor.
   function waterDisc(cx, cz, rx, rz, y) {
-    const pts = [];
+    const pts = [], foam = [];
+    const breathe = 1 + Math.sin(S.t * 0.9 + cx) * 0.012;
     for (let i = 0; i < 28; i++) {
       const a = (i / 28) * Math.PI * 2;
       pts.push([cx + Math.cos(a) * rx, y, cz + Math.sin(a) * rz]);
+      foam.push([cx + Math.cos(a) * rx * breathe, y + 0.04, cz + Math.sin(a) * rz * breathe]);
     }
+    addPoly(foam, [0.92, 0.97, 1], { alpha: 0.35, normal: [0, 1, 0] });
     addPoly(pts, mix(waterCol, [1, 1, 1], sparkle * 0.08), { alpha: 0.88, normal: [0, 1, 0] });
   }
   waterDisc(74, 38, 34, 29, WORLD.waterY);
@@ -276,9 +296,9 @@ export function renderWorld(ctx, W, H, S) {
     const s = p.s * (big ? 1.5 : 1);
     const wall = mix(rgb('#f0e2c8'), rgb('#d9b48f'), p.tone);
     blobShadow(p.x, p.z, 4.4 * s, 0.16);
+    addBox(p.x, p.y - 0.15, p.z, 5.9 * s, 0.5 * s, 4.9 * s, p.face || 0, rgb('#9a8a7a')); // stone footing
     addBox(p.x, p.y, p.z, 5.6 * s, 3.1 * s, 4.6 * s, p.face || 0, wall);
     addRoof(p.x, p.y + 3.1 * s, p.z, 6.6 * s, 2.3 * s, 5.6 * s, p.face || 0, rgb(p.roof || '#b9552f'));
-    // Door and two lit windows on the facing side.
     const f = p.face || 0;
     const put = (lx, ly, w, h, col, glow) => {
       const [rx, rz] = rotY(lx, 2.36 * s, f);
@@ -289,9 +309,12 @@ export function renderWorld(ctx, W, H, S) {
       ], col, { glow });
     };
     put(-0.5 * s, 0, 1 * s, 1.9 * s, rgb('#6b4630'));
-    put(-2.1 * s, 1.5 * s, 0.95 * s, 0.95 * s, windowGlow, night > 0.25);
-    put(1.15 * s, 1.5 * s, 0.95 * s, 0.95 * s, windowGlow, night > 0.25);
-    // Windows on both side walls too, so no cottage presents a blank face.
+    put(-0.62 * s, 1.92 * s, 1.24 * s, 0.18 * s, rgb('#8a6544'));       // lintel
+    for (const wx of [-2.1, 1.15]) {
+      put((wx - 0.1) * s, 1.4 * s, 1.15 * s, 1.15 * s, rgb('#6b4630')); // frame
+      put(wx * s, 1.5 * s, 0.95 * s, 0.95 * s, windowGlow, night > 0.25);
+      put((wx + 0.42) * s, 1.5 * s, 0.11 * s, 0.95 * s, rgb('#6b4630')); // mullion
+    }
     for (const sgn of [-1, 1]) {
       const [ax, az] = rotY(sgn * 2.86 * s, -0.7 * s, f);
       const [bx, bz] = rotY(sgn * 2.86 * s, 0.55 * s, f);
@@ -300,16 +323,14 @@ export function renderWorld(ctx, W, H, S) {
         [p.x + bx, p.y + 2.45 * s, p.z + bz], [p.x + ax, p.y + 2.45 * s, p.z + az],
       ], windowGlow, { glow: night > 0.25 });
     }
-    // Chimney with a lazy smoke curl (drawn later as particles by main).
     const [chx, chz] = rotY(1.7 * s, 0, f);
     addBox(p.x + chx, p.y + 4.4 * s, p.z + chz, 0.7 * s, 1.4 * s, 0.7 * s, f, rgb('#9a8a7a'));
   }
   for (const p of S.props) {
     const dist = Math.hypot(p.x - eye[0], p.z - eye[2]);
     if (dist > 190) continue;
-    // Small scatter fades into fog long before the horizon; skip it early.
     if ((p.kind === 'tree' || p.kind === 'pine' || p.kind === 'bush') && dist > 138) continue;
-    if ((p.kind === 'flowers' || p.kind === 'reeds' || p.kind === 'fence') && dist > 78) continue;
+    if ((p.kind === 'flowers' || p.kind === 'reeds' || p.kind === 'fence' || p.kind === 'mushroom') && dist > 78) continue;
     const s = p.s;
     switch (p.kind) {
       case 'house': drawHouse(p); break;
@@ -318,13 +339,15 @@ export function renderWorld(ctx, W, H, S) {
         blobShadow(p.x, p.z, 6, 0.16);
         addBox(p.x, p.y, p.z, 8 * s, 4 * s, 6 * s, p.face, rgb('#a84a38'));
         addRoof(p.x, p.y + 4 * s, p.z, 9 * s, 2.8 * s, 7 * s, p.face, rgb('#6e4a35'));
+        const [dx, dz] = rotY(0, 3.06 * s, p.face);                    // big barn door
+        addBox(p.x + dx, p.y, p.z + dz, 2.6 * s, 3 * s, 0.18, p.face, rgb('#7a3a2c'));
         break;
       }
       case 'windmill': {
         blobShadow(p.x, p.z, 3.4, 0.16);
         addCylinder(p.x, p.y, p.z, 2.2 * s, 8.5 * s, rgb('#e8dcc2'), 8, 1.5 * s);
         addCone(p.x, p.y + 8.5 * s, p.z, 2.1 * s, 2.4 * s, rgb('#8a5a3b'), 8);
-        // Four sails turning slowly in the vale wind, facing south-west.
+        addBox(p.x - 1.4 * s, p.y, p.z + 1.4 * s, 1 * s, 2 * s, 0.2, 0.78, rgb('#6b4630'));
         const hub = [p.x - 1.9 * s, p.y + 8 * s, p.z + 1.9 * s];
         for (let i = 0; i < 4; i++) {
           const a = S.t * 0.45 + i * Math.PI / 2;
@@ -332,6 +355,7 @@ export function renderWorld(ctx, W, H, S) {
           const side = [hub[0] + Math.cos(a + 0.32) * 4.2 * s, hub[1] + Math.sin(a + 0.32) * 4.2 * s, hub[2]];
           addPoly([hub, tip, side], rgb('#f4ead2'), { normal: [-0.5, 0.25, 0.85] });
         }
+        addBox(hub[0], hub[1] - 0.3, hub[2], 0.6, 0.6, 0.6, 0, rgb('#6b4630'));
         break;
       }
       case 'lighthouse': {
@@ -340,10 +364,10 @@ export function renderWorld(ctx, W, H, S) {
           addCylinder(p.x, p.y + i * 3.1, p.z, 2.5 - i * 0.22, 3.1,
             i % 2 ? rgb('#e8e3d5') : rgb('#c0453a'), 10, 2.28 - i * 0.22);
         }
-        addCylinder(p.x, p.y + 15.5, p.z, 1.7, 1.8, rgb('#2e3a4a'), 8);
-        addCone(p.x, p.y + 17.3, p.z, 2, 1.8, rgb('#2e3a4a'), 8);
-        // The lamp: a warm point that sweeps a beam across the bay at night.
-        addCylinder(p.x, p.y + 15.9, p.z, 1.15, 1.1, rgb('#ffe9a8'), 8);
+        addCylinder(p.x, p.y + 15.5, p.z, 2.1, 0.35, rgb('#2e3a4a'), 10);  // gallery deck
+        addCylinder(p.x, p.y + 15.85, p.z, 1.7, 1.8, rgb('#2e3a4a'), 8);
+        addCone(p.x, p.y + 17.65, p.z, 2, 1.8, rgb('#2e3a4a'), 8);
+        addCylinder(p.x, p.y + 16.25, p.z, 1.15, 1.1, rgb('#ffe9a8'), 8);
         break;
       }
       case 'shrine': {
@@ -351,6 +375,13 @@ export function renderWorld(ctx, W, H, S) {
         addCylinder(p.x, p.y, p.z, 3, 7.5, rgb('#8d8578'), 8, 2.4);
         addCone(p.x, p.y + 7.5, p.z, 3.4, 3, rgb('#5b4a8a'), 8);
         addCylinder(p.x, p.y + 10.2, p.z, 0.28, 1.6, rgb('#ffb36b'), 6);
+        for (const sgn of [-1, 1]) {                                    // prayer banners
+          const flap = Math.sin(S.t * 2.4 + sgn) * 0.18;
+          addPoly([
+            [p.x + sgn * 2.6, p.y + 6.8, p.z], [p.x + sgn * 3.5, p.y + 6.5, p.z + flap],
+            [p.x + sgn * 3.4, p.y + 4.4, p.z + flap], [p.x + sgn * 2.6, p.y + 4.6, p.z],
+          ], rgb(sgn < 0 ? '#c94f6d' : '#3e7ea6'), { normal: [0, 0.2, 1] });
+        }
         break;
       }
       case 'beacon': {
@@ -386,7 +417,6 @@ export function renderWorld(ctx, W, H, S) {
           const [rx, rz] = rotY(sx, 0, p.face);
           addCylinder(p.x + rx, p.y, p.z + rz, 0.09, 2.2, rgb('#6b4630'), 5);
         }
-        // Fruit piles: bright dots of colour on the counter.
         for (let i = 0; i < 5; i++) {
           const [rx, rz] = rotY(-1 + i * 0.5, 0.4, p.face);
           addCone(p.x + rx, p.y + 1.1, p.z + rz, 0.32, 0.4,
@@ -398,7 +428,43 @@ export function renderWorld(ctx, W, H, S) {
         addCylinder(p.x, p.y, p.z, 1.15, 1, rgb('#8d8578'), 9, 1.25);
         addRoof(p.x, p.y + 2.5, p.z, 2.8, 0.9, 2.2, 0.4, rgb('#b9552f'));
         for (const sx of [-1.1, 1.1]) addCylinder(p.x + sx, p.y, p.z, 0.1, 2.6, rgb('#6b4630'), 5);
+        addBox(p.x + 0.5, p.y + 1.15, p.z, 0.55, 0.5, 0.55, 0.4, rgb('#8a6544')); // bucket
         break;
+      case 'signpost': {
+        addCylinder(p.x, p.y, p.z, 0.13, 3.4, rgb('#6b4630'), 6);
+        addBox(p.x, p.y + 2.55, p.z, 2.5, 0.55, 0.14, p.face, rgb('#a8744c'));
+        addBox(p.x, p.y + 1.85, p.z, 2.1, 0.5, 0.14, p.face + 1.9, rgb('#8a6544'));
+        addCone(p.x, p.y + 3.4, p.z, 0.4, 0.5, rgb('#b9552f'), 4);
+        break;
+      }
+      case 'banner': {
+        addCylinder(p.x, p.y, p.z, 0.11, 5.2, rgb('#6b4630'), 6);
+        const flap = Math.sin(S.t * 2.8 + p.x) * 0.3;
+        const [fx, fz] = rotY(1.5, 0, p.face);
+        addPoly([
+          [p.x, p.y + 5.1, p.z], [p.x + fx, p.y + 4.85, p.z + fz + flap * 0.3],
+          [p.x + fx * 0.92, p.y + 3.9, p.z + fz * 0.92], [p.x, p.y + 4.1, p.z],
+        ], rgb(p.tone < 0.5 ? '#c94f6d' : '#e8a13c'), { normal: [0, 0.2, 1] });
+        addBox(p.x, p.y + 4.55, p.z, 0.34, 0.4, 0.34, p.face, rgb('#ffe9a8'));
+        break;
+      }
+      case 'scarecrow': {
+        addCylinder(p.x, p.y, p.z, 0.1, 3, rgb('#6b4630'), 5);
+        addBox(p.x, p.y + 1.55, p.z, 2.2, 0.22, 0.22, p.face, rgb('#6b4630'));
+        addBox(p.x, p.y + 1.1, p.z, 0.85, 1.5, 0.5, p.face, rgb('#3e7ea6'));
+        addCylinder(p.x, p.y + 2.65, p.z, 0.38, 0.5, rgb('#e3c169'), 7);
+        addCylinder(p.x, p.y + 3.05, p.z, 0.62, 0.1, rgb('#c9a06b'), 8);
+        break;
+      }
+      case 'barrel':
+        addCylinder(p.x, p.y, p.z, 0.52, 1.05, rgb('#8a6544'), 8, 0.46);
+        addCylinder(p.x, p.y + 0.42, p.z, 0.56, 0.14, rgb('#5d4030'), 8);
+        break;
+      case 'mushroom': {
+        addCylinder(p.x, p.y, p.z, 0.14 * s, 0.5 * s, rgb('#f0e2c8'), 6);
+        addCone(p.x, p.y + 0.45 * s, p.z, 0.45 * s, 0.4 * s, rgb('#c94f4f'), 7);
+        break;
+      }
       case 'dock': {
         const y = Math.max(p.y, WORLD.waterY) + 0.55;
         addBox(p.x, y - 0.25, p.z, 3.4, 0.28, 2.6, p.face, rgb('#9a744e'));
@@ -435,13 +501,21 @@ export function renderWorld(ctx, W, H, S) {
         const leaf = ['#5da24e', '#6fb457', '#4c9450', '#7ab648'][Math.floor(p.tone * 4)];
         addCone(p.x + sway, p.y + 1.9 * s, p.z, 2.3 * s, 2.6 * s, rgb(leaf), 8);
         addCone(p.x + sway * 1.5, p.y + 3.4 * s, p.z, 1.6 * s, 2.2 * s, mix(rgb(leaf), [1, 1, 0.6], 0.14), 8);
+        // A few fruit dots so orchard trees read up close.
+        if (dist < 55) for (let i = 0; i < 4; i++) {
+          const a = p.rot + i * 1.7;
+          addCone(p.x + Math.cos(a) * 1.5 * s, p.y + 2.7 * s, p.z + Math.sin(a) * 1.5 * s,
+            0.2, 0.35, rgb('#e84a4a'), 5);
+        }
         break;
       }
       case 'rock':
         addCone(p.x, p.y - 0.2, p.z, 1.25 * s, 1.5 * s, rgb('#8d8a92'), 6);
+        addCone(p.x + 0.5 * s, p.y - 0.15, p.z + 0.3 * s, 0.7 * s, 0.9 * s, rgb('#7d7a84'), 5);
         break;
       case 'bush':
         addCone(p.x, p.y, p.z, 1 * s, 1.1 * s, rgb('#4c9450'), 7);
+        addCone(p.x + 0.4 * s, p.y + 0.5 * s, p.z, 0.55 * s, 0.7 * s, rgb('#5da24e'), 6);
         break;
       case 'flowers': {
         if (dist > 70) break;
@@ -460,6 +534,7 @@ export function renderWorld(ctx, W, H, S) {
         break;
       case 'hay':
         addCone(p.x, p.y, p.z, 1.5 * s, 2 * s, rgb('#e3c169'), 8);
+        addCylinder(p.x, p.y + 0.8 * s, p.z, 1.05 * s, 0.18, rgb('#c9a64f'), 8);
         break;
       case 'fence':
         addBox(p.x, p.y + 0.45, p.z, 2.7, 0.16, 0.14, p.face, rgb('#8a6544'));
@@ -468,13 +543,14 @@ export function renderWorld(ctx, W, H, S) {
         break;
       case 'crate':
         addBox(p.x, p.y, p.z, 1.1 * s, 1.1 * s, 1.1 * s, p.rot, rgb('#b08a5a'));
+        addBox(p.x, p.y + 0.48 * s, p.z, 1.16 * s, 0.16 * s, 1.16 * s, p.rot, rgb('#8a6544'));
         break;
       case 'lanternPost': {
         addCylinder(p.x, p.y, p.z, 0.11, 3.1, rgb('#4a3a30'), 5);
         const lit = night > 0.12;
-        addBox(p.x, p.y + 3.05, p.z, 0.52, 0.62, 0.52, p.rot,
-          lit ? rgb('#ffd98a') : rgb('#cfe0e8'));
+        addBox(p.x, p.y + 3.05, p.z, 0.52, 0.62, 0.52, p.rot, lit ? rgb('#ffd98a') : rgb('#cfe0e8'));
         addCone(p.x, p.y + 3.67, p.z, 0.48, 0.4, rgb('#3a2f2a'), 4);
+        if (lit) addCone(p.x, p.y + 2.2, p.z, 1.15, 1.6, rgb('#ffdf9e'), 7, true, 0.16); // halo cone
         break;
       }
       default: break; // the cart is drawn with the player
@@ -482,84 +558,91 @@ export function renderWorld(ctx, W, H, S) {
   }
 
   // --- characters ---------------------------------------------------------
-  function drawPerson(x, y, z, yaw, cloakHex, hatHex, walk, moving, isPlayer) {
+  function drawPerson(x, y, z, yaw, cloakHex, hatHex, walk, moving, isPlayer, wave = 0) {
     blobShadow(x, z, 0.85, 0.3);
     const swing = moving ? Math.sin(walk) * 0.55 : 0;
     const bob = moving ? Math.abs(Math.sin(walk)) * 0.14 : Math.sin(S.t * 1.8 + x) * 0.03;
-    const f = [Math.sin(yaw), Math.cos(yaw)];       // facing (x,z)
+    const f = [Math.sin(yaw), Math.cos(yaw)];
     const side = [f[1], -f[0]];
-    // Legs and boots.
     for (const sgn of [-1, 1]) {
       const lx = x + side[0] * 0.24 * sgn + f[0] * swing * sgn * 0.5;
       const lz = z + side[1] * 0.24 * sgn + f[1] * swing * sgn * 0.5;
       addBox(lx, y + 0.12, lz, 0.34, 0.85, 0.34, yaw, rgb('#4a3b4f'));
       addBox(lx + f[0] * 0.14, y, lz + f[1] * 0.14, 0.38, 0.18, 0.55, yaw, rgb('#33261f'));
     }
-    // Cloak: a tapered body with a bright sash, so the courier reads
-    // instantly against grass, road and snow alike.
     addCylinder(x, y + 0.8 + bob, z, 0.62, 1.25, rgb(cloakHex), 8, 0.42);
     addCylinder(x, y + 1.28 + bob, z, 0.52, 0.3, rgb('#ffd166'), 8, 0.48);
-    // Arms swinging opposite the legs.
+    addCylinder(x, y + 1.92 + bob, z, 0.46, 0.24, mix(rgb(cloakHex), [1, 1, 1], 0.35), 8, 0.4); // scarf
     for (const sgn of [-1, 1]) {
-      const ax = x + side[0] * 0.62 * sgn - f[0] * swing * sgn * 0.45;
-      const az = z + side[1] * 0.62 * sgn - f[1] * swing * sgn * 0.45;
-      addBox(ax, y + 1.05 + bob, az, 0.3, 0.95, 0.3, yaw, mix(rgb(cloakHex), [0, 0, 0], 0.18));
+      // The quest target waves one arm as the courier approaches.
+      const waving = sgn === 1 && wave > 0;
+      const lift = waving ? wave * (1.15 + Math.sin(S.t * 7) * 0.22) : 0;
+      const ax = x + side[0] * (0.62 + lift * 0.35) * sgn - f[0] * swing * sgn * 0.45;
+      const az = z + side[1] * (0.62 + lift * 0.35) * sgn - f[1] * swing * sgn * 0.45;
+      addBox(ax, y + 1.05 + bob + lift, az, 0.3, 0.95, 0.3, yaw, mix(rgb(cloakHex), [0, 0, 0], 0.18));
     }
-    // Head, hair and a wide-brim hat.
     addCylinder(x, y + 2.02 + bob, z, 0.4, 0.62, rgb('#f2c49b'), 8);
     addCylinder(x, y + 2.52 + bob, z, 0.72, 0.12, rgb(hatHex), 9);
     addCylinder(x, y + 2.6 + bob, z, 0.42, 0.42, rgb(hatHex), 8, 0.34);
+    addCylinder(x, y + 2.58 + bob, z, 0.45, 0.14, rgb(cloakHex), 8);   // hat band
     if (isPlayer) {
-      // The courier's lantern, swinging from one hand.
       const lx = x + side[0] * 0.95 - f[0] * swing * 0.45;
       const lz = z + side[1] * 0.95 - f[1] * swing * 0.45;
       addBox(lx, y + 0.78 + bob, lz, 0.4, 0.5, 0.4, yaw, rgb('#ffe9a8'));
       addCone(lx, y + 1.28 + bob, lz, 0.36, 0.3, rgb('#3a2f2a'), 4);
-      // Parcel on the back while carrying a delivery.
       if (S.carrying) {
         addBox(x - f[0] * 0.55, y + 1.25 + bob, z - f[1] * 0.55, 0.85, 0.85, 0.5, yaw, rgb('#c9a06b'));
         addBox(x - f[0] * 0.56, y + 1.6 + bob, z - f[1] * 0.56, 0.9, 0.16, 0.54, yaw, rgb('#c94f6d'));
+        addBox(x - f[0] * 0.57, y + 1.25 + bob, z - f[1] * 0.57, 0.16, 0.85, 0.56, yaw, rgb('#c94f6d'));
       }
     }
   }
 
-  // Deer: grazing, ears up, ready to bolt.
   function drawDeer(d) {
     blobShadow(d.x, d.z, 1.1, 0.26);
     const y = heightAt(d.x, d.z);
     const f = [Math.sin(d.yaw), Math.cos(d.yaw)];
     const side = [f[1], -f[0]];
-    const graze = d.state === 'graze' ? Math.sin(S.t * 0.9 + d.seed) * 0.5 + 0.5 : 0;
+    const graze = d.state === 'graze' ? (Math.sin(S.t * 0.9 + d.seed) * 0.5 + 0.5) * (1 - (d.alert || 0)) : 0;
     const run = d.state === 'flee' ? Math.sin(S.t * 13 + d.seed) * 0.5 : 0;
-    // Tapered body: chest, barrel and rump, with a pale belly stripe.
-    addBox(d.x, y + 0.92, d.z, 0.78, 0.82, 1.85, d.yaw, rgb('#a8744c'));
-    addBox(d.x + f[0] * 0.72, y + 1.02, d.z + f[1] * 0.72, 0.66, 0.72, 0.7, d.yaw, rgb('#b98a5e'));
-    addBox(d.x - f[0] * 0.78, y + 1.0, d.z - f[1] * 0.78, 0.7, 0.76, 0.62, d.yaw, rgb('#9c6a44'));
-    addBox(d.x, y + 0.86, d.z, 0.82, 0.24, 1.6, d.yaw, rgb('#e8d9bc'));
+    const hop = d.state === 'flee' ? Math.abs(Math.sin(S.t * 13 + d.seed)) * 0.32 : 0;
+    addBox(d.x, y + 0.92 + hop, d.z, 0.78, 0.82, 1.85, d.yaw, rgb('#a8744c'));
+    addBox(d.x + f[0] * 0.72, y + 1.02 + hop, d.z + f[1] * 0.72, 0.66, 0.72, 0.7, d.yaw, rgb('#b98a5e'));
+    addBox(d.x - f[0] * 0.78, y + 1.0 + hop, d.z - f[1] * 0.78, 0.7, 0.76, 0.62, d.yaw, rgb('#9c6a44'));
+    addBox(d.x, y + 0.86 + hop, d.z, 0.82, 0.24, 1.6, d.yaw, rgb('#e8d9bc'));
+    // Pale spots along the flank, visible when a deer turns side-on.
+    for (let i = 0; i < 4; i++) {
+      const along = -0.55 + i * 0.38;
+      for (const sgn of [-1, 1]) {
+        addBox(d.x + f[0] * along + side[0] * 0.41 * sgn,
+          y + 1.32 + hop + (i % 2) * 0.18,
+          d.z + f[1] * along + side[1] * 0.41 * sgn,
+          0.16, 0.16, 0.16, d.yaw, rgb('#f4ead2'));
+      }
+    }
     for (const [sx, sz] of [[-0.28, -0.68], [0.28, -0.68], [-0.28, 0.68], [0.28, 0.68]]) {
       const lx = d.x + side[0] * sx + f[0] * (sz + run * Math.sign(sz));
       const lz = d.z + side[1] * sx + f[1] * (sz + run * Math.sign(sz));
-      addBox(lx, y, lz, 0.22, 0.98, 0.22, d.yaw, rgb('#8a5f3d'));
+      addBox(lx, y + hop * 0.4, lz, 0.22, 0.98, 0.22, d.yaw, rgb('#8a5f3d'));
       addBox(lx, y, lz, 0.26, 0.16, 0.3, d.yaw, rgb('#4a3527'));
     }
-    // Neck rises (or dips to graze) in two segments to a muzzled head.
-    const neckY = y + 1.62 - graze * 0.72;
+    const neckY = y + 1.62 - graze * 0.72 + hop;
     const nx = d.x + f[0] * (1.02 + graze * 0.22), nz = d.z + f[1] * (1.02 + graze * 0.22);
     addBox(nx, neckY - 0.42, nz, 0.44, 0.85, 0.5, d.yaw, rgb('#a8744c'));
     const hx = d.x + f[0] * (1.38 + graze * 0.34), hz = d.z + f[1] * (1.38 + graze * 0.34);
     const headY = neckY + 0.28;
     addBox(hx, headY, hz, 0.46, 0.5, 0.78, d.yaw, rgb('#b98a5e'));
     addBox(hx + f[0] * 0.48, headY - 0.06, hz + f[1] * 0.48, 0.32, 0.34, 0.42, d.yaw, rgb('#e8d9bc'));
+    const earLift = (d.alert || 0) * 0.22;      // ears prick up when alert
     for (const sgn of [-1, 1]) {
-      // Ears out sideways, antlers branching up.
-      addCone(hx + side[0] * 0.42 * sgn, headY + 0.34, hz + side[1] * 0.42 * sgn,
+      addCone(hx + side[0] * 0.42 * sgn, headY + 0.34 + earLift, hz + side[1] * 0.42 * sgn,
         0.16, 0.42, rgb('#c9a06b'), 4);
       addCone(hx + side[0] * 0.2 * sgn, headY + 0.48, hz + side[1] * 0.2 * sgn,
         0.09, 0.95, rgb('#e8dcc2'), 4);
       addCone(hx + side[0] * 0.34 * sgn + f[0] * 0.12, headY + 0.95,
         hz + side[1] * 0.34 * sgn + f[1] * 0.12, 0.06, 0.55, rgb('#e8dcc2'), 4);
     }
-    addCone(d.x - f[0] * 1.12, y + 1.42, d.z - f[1] * 1.12, 0.26, 0.55, rgb('#f4ead2'), 5);
+    addCone(d.x - f[0] * 1.12, y + 1.42 + hop, d.z - f[1] * 1.12, 0.26, 0.55, rgb('#f4ead2'), 5);
   }
   for (const d of S.deer) {
     if (Math.hypot(d.x - eye[0], d.z - eye[2]) < 150) drawDeer(d);
@@ -567,10 +650,10 @@ export function renderWorld(ctx, W, H, S) {
   for (const npc of S.npcs) {
     if (Math.hypot(npc.x - eye[0], npc.z - eye[2]) > 170) continue;
     drawPerson(npc.x, heightAt(npc.x, npc.z), npc.z, npc.yaw, npc.cloak, npc.hat,
-      npc.walk, npc.moving, false);
+      npc.walk, npc.moving, false, npc.wave || 0);
   }
 
-  // The wind cart: two big wheels, a bench, a sail that catches the vale
+  // The wind cart: spoked wheels, a bench, a sail that catches the vale
   // wind, and lanterns front and back. The player's ride across the map.
   function drawCart(cart) {
     const { x, z, yaw } = cart;
@@ -583,16 +666,24 @@ export function renderWorld(ctx, W, H, S) {
     addBox(x + f[0] * 1.55, y + 1.3, z + f[1] * 1.55, 2.3, 0.55, 0.4, yaw, rgb('#a8744c'));
     for (const sgn of [-1, 1]) {
       const wx = x + side[0] * 1.45 * sgn, wz = z + side[1] * 1.45 * sgn;
-      // Wheel as an octagon disc, spokes implied by alternating tones.
       const pts = [];
       for (let i = 0; i < 8; i++) {
         const a = cart.wheel + (i / 8) * Math.PI * 2;
         pts.push([wx + f[0] * Math.cos(a) * 1.05, y + 1.05 + Math.sin(a) * 1.05, wz + f[1] * Math.cos(a) * 1.05]);
       }
       addPoly(pts, rgb('#7d5233'), { normal: [side[0] * sgn, 0.2, side[1] * sgn] });
+      // Spokes: pale bars across the wheel face, turning with it.
+      for (let i = 0; i < 4; i++) {
+        const a = cart.wheel + i * Math.PI / 4;
+        const ox = side[0] * 0.09 * sgn, oz = side[1] * 0.09 * sgn;
+        addPoly([
+          [wx + ox - f[0] * Math.cos(a) * 0.95, y + 1.05 - Math.sin(a) * 0.95, wz + oz - f[1] * Math.cos(a) * 0.95],
+          [wx + ox + f[0] * Math.cos(a) * 0.95, y + 1.05 + Math.sin(a) * 0.95, wz + oz + f[1] * Math.cos(a) * 0.95],
+          [wx + ox + f[0] * Math.cos(a + 0.14) * 0.95, y + 1.05 + Math.sin(a + 0.14) * 0.95, wz + oz + f[1] * Math.cos(a + 0.14) * 0.95],
+        ], rgb('#c9a06b'), { normal: [side[0] * sgn, 0.2, side[1] * sgn] });
+      }
       addBox(wx, y + 0.85, wz, 0.42, 0.42, 0.42, yaw, rgb('#c9a06b'));
     }
-    // Mast and sail, bellied by the wind.
     const mx = x + f[0] * 0.7, mz = z + f[1] * 0.7;
     addCylinder(mx, y + 1.4, mz, 0.11, 4.4, rgb('#6b4630'), 6);
     const belly = 0.55 + Math.sin(S.t * 2.2) * 0.14 + (S.riding ? 0.35 : 0);
@@ -602,8 +693,14 @@ export function renderWorld(ctx, W, H, S) {
     addPoly([top, foot, mid], rgb('#f6e7c8'), { normal: [side[0], 0.3, side[1]] });
     addPoly([top, [mx, y + 2.1, mz], foot], mix(rgb('#f6e7c8'), rgb('#e2703a'), 0.25),
       { normal: [side[0], 0.3, side[1]] });
-    // A painted sun on the sail.
     addCone(mid[0], mid[1] - 0.4, mid[2], 0.5, 0.8, rgb('#e2703a'), 8);
+    // Pennant at the masthead, streaming with speed.
+    const stream = 0.7 + (cart.speed || 0) * 0.05;
+    addPoly([
+      [mx, y + 5.85, mz],
+      [mx - f[0] * stream, y + 5.62, mz - f[1] * stream],
+      [mx, y + 5.42, mz],
+    ], rgb('#c94f6d'), { normal: [side[0], 0.3, side[1]] });
     for (const sgn of [-1, 1]) {
       const lx = x + side[0] * 1.25 * sgn + f[0] * 1.8;
       const lz = z + side[1] * 1.25 * sgn + f[1] * 1.8;
@@ -615,23 +712,26 @@ export function renderWorld(ctx, W, H, S) {
     drawPerson(S.player.x, S.player.y, S.player.z, S.player.yaw,
       '#d94f3d', '#f2d492', S.player.walk, S.player.moving, true);
   } else {
-    // Seated on the cart bench, lantern in hand.
     const c = S.cart;
     const f = [Math.sin(c.yaw), Math.cos(c.yaw)];
     drawPerson(c.x - f[0] * 1.15, heightAt(c.x, c.z) + 1.15, c.z - f[1] * 1.15,
       c.yaw, '#d94f3d', '#f2d492', 0, false, true);
   }
 
-  // Star shards: spinning crystals with a halo, visible across a field.
+  // Star shards: spinning crystals over a soft halo disc and a light
+  // pillar, so a shard glints across a field without a HUD marker.
   for (const sh of S.shards) {
     if (sh.taken) continue;
-    const d = Math.hypot(sh.x - eye[0], sh.z - eye[2]);
-    if (d > 170) continue;
+    if (Math.hypot(sh.x - eye[0], sh.z - eye[2]) > 170) continue;
     const y = sh.y + 1.7 + Math.sin(S.t * 2.2 + sh.id * 1.7) * 0.35;
-    const a = S.t * 1.8 + sh.id;
-    addCone(sh.x, y, sh.z, 0.55, 1.5, rgb('#ffe27a'), 4);
-    addCone(sh.x, y, sh.z, 0.55, -1.1, rgb('#f2a13c'), 4);
-    void a;
+    const halo = [];
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2 + S.t * 0.6;
+      halo.push([sh.x + Math.cos(a) * 1.5, sh.y + 0.25, sh.z + Math.sin(a) * 1.5]);
+    }
+    addPoly(halo, rgb('#ffe27a'), { alpha: 0.3, glow: true, normal: [0, 1, 0] });
+    addCone(sh.x, y, sh.z, 0.55, 1.5, rgb('#ffe27a'), 4, true);
+    addCone(sh.x, y, sh.z, 0.55, -1.1, rgb('#f2a13c'), 4, true);
   }
 
   // --- paint, far to near, with fog --------------------------------------
@@ -655,7 +755,7 @@ export function renderWorld(ctx, W, H, S) {
     ctx.fill();
   }
 
-  // Birds: two-stroke wings wheeling over the lake and fields.
+  // Birds: two-stroke wings wheeling over the lake and fields, banked.
   ctx.strokeStyle = `rgba(30,40,60,${0.75 - night * 0.5})`;
   ctx.lineWidth = 2.4;
   for (const b of S.birds) {
@@ -663,10 +763,11 @@ export function renderWorld(ctx, W, H, S) {
     if (!s || s[2] > 190) continue;
     const flap = Math.sin(S.t * 9 + b.seed) * 0.55;
     const w = Math.max(4, 130 / s[2]);
+    const bank = (b.bank || 0) * w;
     ctx.beginPath();
-    ctx.moveTo(s[0] - w, s[1] - flap * w * 0.6);
+    ctx.moveTo(s[0] - w, s[1] - flap * w * 0.6 + bank);
     ctx.lineTo(s[0], s[1]);
-    ctx.lineTo(s[0] + w, s[1] - flap * w * 0.6);
+    ctx.lineTo(s[0] + w, s[1] - flap * w * 0.6 - bank);
     ctx.stroke();
   }
 
@@ -698,28 +799,26 @@ export function renderWorld(ctx, W, H, S) {
       marker(lm.x, heightAt(lm.x, lm.z) + 13, lm.z, `${lm.icon} ${lm.name}`, 'rgba(255,246,221,0.92)', 20);
     }
   }
-  // Waypoint flag from a ground click.
   if (S.waypoint) {
     const w = S.waypoint;
     marker(w.x, heightAt(w.x, w.z) + 3.6 + Math.sin(S.t * 4) * 0.3, w.z, '⚑', '#7fe0a8', 30);
   }
 
-  // Particles (sparkles, dust, fireflies, chimney smoke) as soft dots.
   for (const pt of S.particles) {
     const s = project([pt.x, pt.y, pt.z]);
     if (!s) continue;
-    const r = Math.max(1.2, pt.size * 90 / s[2]);
+    const pulse = pt.kind === 'firefly' ? 0.55 + 0.45 * Math.sin(S.t * 4 + (pt.seed || 0)) : 1;
+    const r = Math.max(1.2, pt.size * 90 / s[2]) * pulse;
     ctx.fillStyle = pt.color;
-    ctx.globalAlpha = Math.min(1, pt.life) * 0.9;
+    ctx.globalAlpha = Math.min(1, pt.life) * 0.9 * pulse;
     ctx.beginPath();
     ctx.arc(s[0], s[1], r, 0, 7);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
 
-  // Lighthouse beam sweeping the bay after dark.
   if (night > 0.3) {
-    const lamp = project([-56, heightAt(-56, 102) + 16.4, 102]);
+    const lamp = project([-56, heightAt(-56, 102) + 16.9, 102]);
     if (lamp) {
       const a = S.t * 0.5;
       const end = project([-56 + Math.cos(a) * 70, 2, 102 + Math.sin(a) * 70]);
@@ -738,7 +837,6 @@ export function renderWorld(ctx, W, H, S) {
     }
   }
 
-  // The courier's lantern throws a warm pool of light at night.
   if (night > 0.15 && S.mode !== 'title') {
     const p = project([S.focus.x, S.focus.y + 1.4, S.focus.z]);
     if (p) {
@@ -750,7 +848,6 @@ export function renderWorld(ctx, W, H, S) {
     }
   }
 
-  // Rain shower: slanted streaks and a grey veil.
   if (S.weather === 'rain') {
     ctx.fillStyle = 'rgba(70,90,120,0.18)';
     ctx.fillRect(0, 0, W, H);
@@ -766,7 +863,6 @@ export function renderWorld(ctx, W, H, S) {
     ctx.stroke();
   }
 
-  // Gentle vignette to frame the distance.
   const vig = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, H * 0.95);
   vig.addColorStop(0, 'rgba(10,10,20,0)');
   vig.addColorStop(1, 'rgba(10,10,20,0.28)');
