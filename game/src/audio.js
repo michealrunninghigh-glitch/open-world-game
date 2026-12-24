@@ -1,212 +1,149 @@
-// audio.js — every sound in the vale is synthesised live with WebAudio:
-// no audio files, no network. A tiny master chain (gain + gentle
-// compressor) keeps overlapping chimes from clipping, rain is filtered
-// noise that fades in and out with the weather, and each courier action
-// gets a short, recognisable motif: paper for pickups, coins for
-// deliveries, a rising arpeggio for shards, a bell for the beacon.
+// audio.js — procedural sound, no files: wind over the vale, soft
+// footsteps, birdsong, pickup chimes, a delivery fanfare, the beacon's
+// deep bell, and a sparse plucked-string theme that drifts in and out.
+// Everything is oscillators and filtered noise, started on the player's
+// first interaction as browsers require. Rain adds its own noise layer.
 
 let ctx = null;
 let master = null;
 let muted = false;
-let rainNodes = null;
-let rainWanted = false;
+let rainGain = null;
+let musicTimer = null;
+let noteIndex = 0;
 
-// Browsers only let audio start after a gesture, so initAudio is wired
-// to the first key press / pointer down and is safe to call repeatedly.
 export function initAudio() {
-  if (ctx) {
-    if (ctx.state === 'suspended') ctx.resume();
-    return;
-  }
-  const AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC) return;
-  ctx = new AC();
-  const comp = ctx.createDynamicsCompressor();
-  comp.threshold.value = -18;
-  comp.ratio.value = 6;
-  comp.connect(ctx.destination);
+  if (ctx) { ctx.resume(); return; }
+  try {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+  } catch { return; }
   master = ctx.createGain();
-  master.gain.value = muted ? 0 : 0.55;
-  master.connect(comp);
-  if (rainWanted) startRain();
+  master.gain.value = muted ? 0 : 0.5;
+  master.connect(ctx.destination);
+  startWind();
+  startRainLayer();
+  startTheme();
 }
 
 export function toggleMute() {
   muted = !muted;
-  if (master && ctx) {
-    master.gain.setTargetAtTime(muted ? 0 : 0.55, ctx.currentTime, 0.03);
-  }
+  if (master) master.gain.value = muted ? 0 : 0.5;
   return muted;
 }
-
 export const isMuted = () => muted;
 
-// --- rain: looped brown-ish noise through a lowpass, gain-faded --------
-function startRain() {
-  if (!ctx || rainNodes) return;
-  const seconds = 2;
-  const buffer = ctx.createBuffer(1, ctx.sampleRate * seconds, ctx.sampleRate);
+// Weather hook: main.js fades the rain layer in and out with showers.
+export function setRain(on) {
+  if (!ctx || !rainGain) return;
+  rainGain.gain.linearRampToValueAtTime(on ? 0.11 : 0, ctx.currentTime + 1.6);
+}
+
+function noiseBuffer(seconds, soften) {
+  const len = Math.floor(ctx.sampleRate * seconds);
+  const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
   const data = buffer.getChannelData(0);
   let last = 0;
-  for (let i = 0; i < data.length; i++) {
+  for (let i = 0; i < len; i++) {
     const white = Math.random() * 2 - 1;
-    last = (last + 0.03 * white) / 1.03;      // soften into patter
-    data[i] = last * 3.2;
+    last = last * soften + white * (1 - soften);
+    data[i] = last * 6;
   }
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-  source.loop = true;
+  return buffer;
+}
+
+// Looping filtered noise whose gain breathes like gusts over the hills.
+function startWind() {
+  const src = ctx.createBufferSource();
+  src.buffer = noiseBuffer(3, 0.96);
+  src.loop = true;
   const filter = ctx.createBiquadFilter();
   filter.type = 'lowpass';
-  filter.frequency.value = 1400;
+  filter.frequency.value = 420;
   const gain = ctx.createGain();
-  gain.gain.value = 0;
-  gain.gain.setTargetAtTime(0.16, ctx.currentTime, 1.2);
-  source.connect(filter).connect(gain).connect(master);
-  source.start();
-  rainNodes = { source, gain };
+  gain.gain.value = 0.14;
+  const lfo = ctx.createOscillator();
+  lfo.frequency.value = 0.07;
+  const lfoGain = ctx.createGain();
+  lfoGain.gain.value = 0.07;
+  lfo.connect(lfoGain).connect(gain.gain);
+  src.connect(filter).connect(gain).connect(master);
+  src.start();
+  lfo.start();
+}
+function startRainLayer() {
+  const src = ctx.createBufferSource();
+  src.buffer = noiseBuffer(2, 0.55);       // brighter hiss than the wind
+  src.loop = true;
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.value = 1800;
+  rainGain = ctx.createGain();
+  rainGain.gain.value = 0;
+  src.connect(filter).connect(rainGain).connect(master);
+  src.start();
 }
 
-function stopRain() {
-  if (!ctx || !rainNodes) return;
-  const { source, gain } = rainNodes;
-  gain.gain.setTargetAtTime(0, ctx.currentTime, 0.8);
-  window.setTimeout(() => { try { source.stop(); } catch { /* done */ } }, 2600);
-  rainNodes = null;
+// A wandering pentatonic pluck, one note every few seconds — the vale's
+// theme, quiet enough to walk to. Pauses itself while muted.
+const THEME = [392, 440, 523, 587, 659, 587, 523, 440, 392, 330, 392, 523];
+function startTheme() {
+  if (musicTimer) return;
+  const play = () => {
+    if (!muted && Math.random() < 0.82) {
+      tone(THEME[noteIndex % THEME.length], 0, 1.9, 'triangle', 0.055);
+      if (Math.random() < 0.3) tone(THEME[noteIndex % THEME.length] * 2, 0.16, 1.2, 'sine', 0.02);
+    }
+    noteIndex++;
+    musicTimer = setTimeout(play, 2600 + Math.random() * 2400);
+  };
+  musicTimer = setTimeout(play, 1800);
 }
 
-export function setRain(on) {
-  rainWanted = on;
+function tone(freq, at, dur, type = 'sine', vol = 0.22, glideTo = null) {
   if (!ctx) return;
-  if (on) startRain();
-  else stopRain();
-}
-
-// --- note helpers --------------------------------------------------------
-// One enveloped oscillator note. `when` is seconds from now; a slight
-// detuned second partial makes bells and chimes feel struck, not beeped.
-function note(freq, { when = 0, dur = 0.35, type = 'sine', vol = 0.22, slide = 0 } = {}) {
-  if (!ctx || muted) return;
-  const t0 = ctx.currentTime + when;
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   osc.type = type;
+  const t0 = ctx.currentTime + at;
   osc.frequency.setValueAtTime(freq, t0);
-  if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t0 + dur);
+  if (glideTo) osc.frequency.exponentialRampToValueAtTime(glideTo, t0 + dur);
   gain.gain.setValueAtTime(0, t0);
-  gain.gain.linearRampToValueAtTime(vol, t0 + 0.012);
-  gain.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+  gain.gain.linearRampToValueAtTime(vol, t0 + 0.02);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
   osc.connect(gain).connect(master);
   osc.start(t0);
   osc.stop(t0 + dur + 0.05);
 }
 
-function bell(freq, when = 0, vol = 0.2) {
-  note(freq, { when, dur: 1.5, vol });
-  note(freq * 2.76, { when, dur: 0.7, vol: vol * 0.32 });
-  note(freq * 5.4, { when, dur: 0.28, vol: vol * 0.12 });
-}
-
-// Short filtered-noise burst: footsteps, splashes, paper, hooves.
-function noiseBurst({ when = 0, dur = 0.12, vol = 0.12, freq = 900, q = 0.8 } = {}) {
-  if (!ctx || muted) return;
-  const t0 = ctx.currentTime + when;
-  const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
-  const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'bandpass';
-  filter.frequency.value = freq;
-  filter.Q.value = q;
-  const gain = ctx.createGain();
-  gain.gain.setValueAtTime(vol, t0);
-  gain.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
-  source.connect(filter).connect(gain).connect(master);
-  source.start(t0);
-}
-
-// Pentatonic ladder the shard chime climbs as the collection grows.
-const LADDER = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.7, 1318.5, 1568, 1760, 2093, 2349.3];
-
 export const sfx = {
-  // Talking: two soft paper-and-voice blips, pitch wandering a little.
-  talk() {
-    const base = 340 + Math.random() * 70;
-    note(base, { dur: 0.09, type: 'triangle', vol: 0.1 });
-    note(base * 1.24, { when: 0.09, dur: 0.11, type: 'triangle', vol: 0.09 });
-    noiseBurst({ dur: 0.06, vol: 0.035, freq: 2600 });
+  step(riding) {
+    tone(riding ? 82 : 118 + Math.random() * 26, 0, 0.09, 'triangle', riding ? 0.1 : 0.05);
+    if (riding && Math.random() < 0.4) tone(240 + Math.random() * 60, 0.02, 0.07, 'sawtooth', 0.012);
   },
-  // Delivery paid: a little coin cascade over a warm major third.
+  jump() { tone(320, 0, 0.22, 'sine', 0.07, 520); },
+  land() { tone(96, 0, 0.14, 'triangle', 0.1); },
+  pickup() { [880, 1174, 1568].forEach((f, i) => tone(f, i * 0.07, 0.5, 'sine', 0.16)); },
+  shard(n = 1) {
+    const base = 660 + n * 40;             // each shard chimes a step higher
+    [base, base * 1.335, base * 2].forEach((f, i) => tone(f, i * 0.09, 0.8, 'sine', 0.15));
+  },
+  talk() { tone(660, 0, 0.14, 'sine', 0.1); tone(880, 0.09, 0.18, 'sine', 0.1); },
   deliver() {
-    [1318.5, 1760, 2093].forEach((f, i) => note(f, { when: i * 0.07, dur: 0.32, vol: 0.13 }));
-    note(659.25, { dur: 0.5, type: 'triangle', vol: 0.12 });
-    note(987.77, { when: 0.05, dur: 0.5, type: 'triangle', vol: 0.1 });
+    [523, 659, 784, 1046].forEach((f, i) => tone(f, i * 0.11, 0.65, 'triangle', 0.2));
+    tone(1318, 0.48, 0.9, 'sine', 0.12);
   },
-  // Star shard: the next rung of the ladder, brighter every time.
-  shard(count = 1) {
-    const f = LADDER[Math.min(LADDER.length - 1, Math.max(0, count - 1))];
-    bell(f, 0, 0.16);
-    note(f * 2, { when: 0.06, dur: 0.5, vol: 0.07 });
-  },
-  // New landmark discovered: a small fanfare fifth.
-  discover() {
-    note(587.33, { dur: 0.4, type: 'triangle', vol: 0.14 });
-    note(880, { when: 0.13, dur: 0.55, type: 'triangle', vol: 0.14 });
-  },
-  waypoint() {
-    note(1046.5, { dur: 0.16, vol: 0.1 });
-    note(1568, { when: 0.08, dur: 0.22, vol: 0.08 });
-  },
-  mount() {
-    noiseBurst({ dur: 0.16, vol: 0.09, freq: 520 });
-    note(196, { dur: 0.24, type: 'triangle', vol: 0.13, slide: 60 });
-    note(392, { when: 0.1, dur: 0.3, type: 'triangle', vol: 0.1 });
-  },
-  jump() {
-    note(300, { dur: 0.18, type: 'sine', vol: 0.08, slide: 260 });
-  },
-  land() {
-    noiseBurst({ dur: 0.1, vol: 0.1, freq: 380 });
-    note(120, { dur: 0.14, vol: 0.09, slide: -40 });
-  },
-  step(riding = false) {
-    if (riding) {
-      // Cart wheels: a soft wooden rumble-clack.
-      noiseBurst({ dur: 0.07, vol: 0.045, freq: 640, q: 2 });
-      noiseBurst({ when: 0.05, dur: 0.05, vol: 0.03, freq: 980, q: 2 });
-    } else {
-      noiseBurst({ dur: 0.055, vol: 0.04, freq: 700 + Math.random() * 250 });
-    }
-  },
-  splash() {
-    noiseBurst({ dur: 0.22, vol: 0.09, freq: 1500, q: 0.5 });
-    noiseBurst({ when: 0.05, dur: 0.16, vol: 0.05, freq: 2300, q: 0.5 });
-  },
-  deerBolt() {
-    // Startled hooves scattering away.
-    for (let i = 0; i < 5; i++) {
-      noiseBurst({ when: i * 0.09, dur: 0.05, vol: 0.07 - i * 0.01, freq: 800 + i * 120, q: 1.6 });
-    }
-  },
+  discover() { [392, 587, 784].forEach((f, i) => tone(f, i * 0.13, 0.8, 'sine', 0.15)); },
+  mount() { tone(196, 0, 0.25, 'triangle', 0.16); tone(294, 0.1, 0.3, 'triangle', 0.14); },
+  splash() { tone(240, 0, 0.3, 'sine', 0.08, 150); },
+  deerBolt() { tone(520, 0, 0.18, 'sine', 0.05, 760); tone(760, 0.14, 0.22, 'sine', 0.04, 980); },
   birdsong() {
-    const base = 2400 + Math.random() * 900;
-    const chirps = 2 + Math.floor(Math.random() * 3);
-    for (let i = 0; i < chirps; i++) {
-      note(base * (1 + Math.random() * 0.16), {
-        when: i * 0.13, dur: 0.09, vol: 0.035, slide: 500,
-      });
-    }
+    const f = 2100 + Math.random() * 900;
+    tone(f, 0, 0.12, 'sine', 0.028, f * 1.25);
+    tone(f * 1.18, 0.16, 0.14, 'sine', 0.024, f * 0.92);
   },
-  // The Ember Beacon: a deep bell, then the vale answering in thirds.
+  waypoint() { tone(740, 0, 0.2, 'sine', 0.09); tone(1108, 0.1, 0.3, 'sine', 0.08); },
   beacon() {
-    bell(196, 0, 0.3);
-    bell(293.66, 0.35, 0.22);
-    bell(392, 0.7, 0.22);
-    bell(587.33, 1.1, 0.18);
-    [783.99, 987.77, 1174.7, 1568].forEach((f, i) =>
-      note(f, { when: 1.35 + i * 0.14, dur: 0.9, vol: 0.09 }));
+    [131, 196, 262, 392, 523].forEach((f, i) => tone(f, i * 0.22, 2.4, 'sine', 0.24));
+    tone(65, 0, 3.2, 'sine', 0.3);
+    [784, 1046].forEach((f, i) => tone(f, 1.1 + i * 0.3, 2, 'sine', 0.1));
   },
 };

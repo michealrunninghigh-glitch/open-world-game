@@ -1,246 +1,149 @@
-// entities.js — the vale's living things. Villagers stroll a small
-// patrol around their home spot, pause to chat, and wave when the
-// courier (or their own parcel) comes near. Deer graze in Pinewood and
-// the meadows, lift their heads as you approach, and bolt if you rush
-// them. Birds wheel in loose flocks over the lake and fields, banking
-// into their turns. Fireflies drift up around the courier after dark.
-// Everything is plain data + update functions; render.js draws it.
+// entities.js — the living vale: villagers going about their day, deer
+// that graze, lift their heads and bolt, birds wheeling in loose skeins
+// over the lake, and fireflies that come out when the lanterns do.
 
 import { heightAt, seededRandom } from './world.js';
 import { PEOPLE } from './quests.js';
 
-// --- villagers -----------------------------------------------------------
-// Each NPC keeps a home anchor (their quest spot), wanders to nearby
-// points of interest, idles, then wanders again. The quest target stays
-// closer to home and waves, so the person you need is easy to spot.
+// Villagers wander a small circuit around their home spot, pausing to
+// look around; the quest giver/receiver stands still and turns to face
+// the courier, so they are easy to find and feel aware of you.
 export function makeNpcs() {
-  const rand = seededRandom(7411);
   return PEOPLE.map((p, i) => ({
-    id: p.id,
-    name: p.name,
-    role: p.role,
-    place: p.place,
-    cloak: p.cloak,
-    hat: p.hat,
-    homeX: p.x,
-    homeZ: p.z,
-    x: p.x,
-    z: p.z,
-    yaw: rand() * Math.PI * 2,
-    walk: rand() * 6,
-    moving: false,
-    wave: 0,
-    state: 'idle',
-    timer: 1 + rand() * 3,
-    tx: p.x,
-    tz: p.z,
-    seed: i * 1.618 + 0.37,
+    ...p,
+    homeX: p.x, homeZ: p.z,
+    yaw: i * 1.1, walk: i * 2.3, moving: false,
+    tx: p.x, tz: p.z, wait: i * 1.7, seed: i * 13.7, wave: 0,
   }));
 }
 
-function turnToward(npc, targetYaw, dt, rate = 3.2) {
-  let diff = targetYaw - npc.yaw;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  npc.yaw += diff * Math.min(1, dt * rate);
-  return Math.abs(diff);
+function turnToward(npc, targetYaw, dt, rate = 4) {
+  let dy = targetYaw - npc.yaw;
+  while (dy > Math.PI) dy -= Math.PI * 2;
+  while (dy < -Math.PI) dy += Math.PI * 2;
+  npc.yaw += dy * Math.min(1, dt * rate);
 }
 
 export function updateNpcs(npcs, dt, t, questTargetId, player = null) {
   for (const npc of npcs) {
     const isTarget = npc.id === questTargetId;
-    const playerDist = player
-      ? Math.hypot(player.x - npc.x, player.z - npc.z)
-      : Infinity;
-
-    // Wave at the courier when close, or while they hold your parcel.
-    const wantsWave = playerDist < 9 || (isTarget && playerDist < 26);
-    npc.wave += ((wantsWave ? 1 : 0) - npc.wave) * Math.min(1, dt * 5);
-
-    // Stand and face the courier for a chat instead of wandering off.
-    if (playerDist < 4.2) {
+    if (isTarget) {
       npc.moving = false;
-      turnToward(npc, Math.atan2(player.x - npc.x, player.z - npc.z), dt, 4.5);
+      if (player) {
+        const d = Math.hypot(player.x - npc.x, player.z - npc.z);
+        if (d < 22) turnToward(npc, Math.atan2(player.x - npc.x, player.z - npc.z), dt);
+        npc.wave = d < 9 ? Math.min(1, npc.wave + dt * 3) : Math.max(0, npc.wave - dt * 2);
+      }
       continue;
     }
-
-    npc.timer -= dt;
-    if (npc.state === 'idle') {
+    npc.wave = Math.max(0, npc.wave - dt * 2);
+    npc.wait -= dt;
+    const dx = npc.tx - npc.x, dz = npc.tz - npc.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.6) {
       npc.moving = false;
-      // Idle sway: look around the green, the dock, the fields.
-      npc.yaw += Math.sin(t * 0.35 + npc.seed * 7) * dt * 0.22;
-      if (npc.timer <= 0) {
-        const radius = isTarget ? 3.2 : 7.5;
-        const a = Math.random() * Math.PI * 2;
-        const r = radius * (0.35 + Math.random() * 0.65);
-        npc.tx = npc.homeX + Math.sin(a) * r;
-        npc.tz = npc.homeZ + Math.cos(a) * r;
-        npc.state = 'walk';
+      // Idle look-around: slow head-turns toward home, then away.
+      turnToward(npc, Math.sin(t * 0.4 + npc.seed) * 1.6 + npc.seed, dt, 1.2);
+      if (npc.wait <= 0) {
+        const a = Math.sin(t * 0.37 + npc.seed) * 6.28;
+        const r = 3 + (Math.sin(t * 0.21 + npc.seed * 2) * 0.5 + 0.5) * 6;
+        npc.tx = npc.homeX + Math.cos(a) * r;
+        npc.tz = npc.homeZ + Math.sin(a) * r;
+        if (heightAt(npc.tx, npc.tz) < 0.6) { npc.tx = npc.homeX; npc.tz = npc.homeZ; }
+        npc.wait = 2.5 + (Math.sin(npc.seed + t) * 0.5 + 0.5) * 4;
       }
     } else {
-      const dx = npc.tx - npc.x;
-      const dz = npc.tz - npc.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist < 0.35) {
-        npc.state = 'idle';
-        npc.timer = 2.2 + Math.random() * 4.5;
-        npc.moving = false;
-      } else {
-        const heading = Math.atan2(dx, dz);
-        const off = turnToward(npc, heading, dt);
-        const speed = 1.55 * Math.max(0.25, 1 - off / Math.PI);
-        npc.x += Math.sin(npc.yaw) * speed * dt;
-        npc.z += Math.cos(npc.yaw) * speed * dt;
-        npc.walk += dt * speed * 3.4;
-        npc.moving = true;
-      }
+      npc.moving = true;
+      turnToward(npc, Math.atan2(dx, dz), dt, 6);
+      const speed = 1.7;
+      npc.x += (dx / dist) * speed * dt;
+      npc.z += (dz / dist) * speed * dt;
+      npc.walk += dt * 7.5;
     }
   }
 }
 
-// --- deer ------------------------------------------------------------------
-// A small herd with a graze → alert → flee state machine. Alertness is
-// a 0..1 value the renderer uses for ear lift and head height, so the
-// player can read how close they are to spooking the herd.
-const DEER_GROUNDS = [
-  [-70, 34], [-62, 18], [-88, 8],          // Pinewood edge
-  [26, -44], [58, -30],                    // Sunfield meadows
-  [-30, -18], [12, 66],                    // west meadow, south pasture
-  [78, 6],                                 // east shore grass
-];
-
+// Deer herds in Pinewood, Sunfield, the eastern meadow and the west vale.
+// States: graze (head down), alert (head up, watching you), amble, flee.
 export function makeDeer() {
-  const rand = seededRandom(90210);
+  const rnd = seededRandom(777);
+  const herds = [[-70, 44], [30, -44], [86, 8], [-38, -22]];
   const deer = [];
-  for (const [gx, gz] of DEER_GROUNDS) {
-    const count = 2 + Math.floor(rand() * 2);
-    for (let i = 0; i < count; i++) {
+  for (const [hx, hz] of herds) {
+    for (let i = 0; i < 4; i++) {
       deer.push({
-        x: gx + (rand() - 0.5) * 14,
-        z: gz + (rand() - 0.5) * 14,
-        homeX: gx,
-        homeZ: gz,
-        yaw: rand() * Math.PI * 2,
-        state: 'graze',
-        alert: 0,
-        timer: rand() * 5,
-        tx: gx,
-        tz: gz,
-        seed: rand() * 20,
-        speed: 0,
+        x: hx + (rnd() - 0.5) * 16, z: hz + (rnd() - 0.5) * 16,
+        homeX: hx, homeZ: hz,
+        yaw: rnd() * 6.28, state: 'graze', seed: rnd() * 20,
+        tx: hx, tz: hz, timer: rnd() * 6, alert: 0,
       });
     }
   }
   return deer;
 }
 
-// Returns how many deer bolted this frame (for the toast + hoofbeats).
 export function updateDeer(deer, dt, player) {
-  let bolted = 0;
+  let fled = 0;
   for (const d of deer) {
-    const dx = d.x - player.x;
-    const dz = d.z - player.z;
+    const dx = d.x - player.x, dz = d.z - player.z;
     const dist = Math.hypot(dx, dz);
-
-    if (d.state === 'flee') {
-      d.timer -= dt;
-      d.speed = Math.min(11.5, d.speed + dt * 16);
-      // Steer away from the player, curving back toward home ground.
-      const away = Math.atan2(dx, dz);
-      const home = Math.atan2(d.homeX - d.x, d.homeZ - d.z);
-      let diff = away - d.yaw;
-      while (diff > Math.PI) diff -= Math.PI * 2;
-      while (diff < -Math.PI) diff += Math.PI * 2;
-      d.yaw += diff * Math.min(1, dt * 2.6);
-      if (d.timer < 1.2) {
-        let hd = home - d.yaw;
-        while (hd > Math.PI) hd -= Math.PI * 2;
-        while (hd < -Math.PI) hd += Math.PI * 2;
-        d.yaw += hd * Math.min(1, dt * 1.4);
-      }
-      d.x += Math.sin(d.yaw) * d.speed * dt;
-      d.z += Math.cos(d.yaw) * d.speed * dt;
-      d.alert = Math.max(0, d.alert - dt * 0.5);
-      if (d.timer <= 0 && dist > 20) {
-        d.state = 'graze';
-        d.speed = 0;
-        d.timer = 2 + Math.random() * 4;
-      }
-      continue;
-    }
-
-    // Alertness rises as the courier closes in; a fast approach (or
-    // arriving by cart) spooks them from further away.
-    const spookRange = 13;
-    if (dist < spookRange) {
-      d.alert = Math.min(1, d.alert + dt * (1.6 - dist / spookRange));
-      d.state = 'alert';
-      d.yaw += (Math.atan2(player.x - d.x, player.z - d.z) - d.yaw) * Math.min(1, dt * 3);
-    } else {
-      d.alert = Math.max(0, d.alert - dt * 0.45);
-      if (d.alert < 0.25) d.state = 'graze';
-    }
-    if (dist < 6.5 || d.alert >= 1) {
-      d.state = 'flee';
-      d.timer = 2.6 + Math.random() * 1.6;
-      d.yaw = Math.atan2(dx, dz) + (Math.random() - 0.5) * 0.7;
-      bolted++;
-      continue;
-    }
-
-    // Grazing drift: amble a few steps, dip the head, amble again.
     d.timer -= dt;
-    if (d.state === 'graze') {
-      if (d.timer <= 0) {
-        const a = Math.random() * Math.PI * 2;
-        d.tx = d.homeX + Math.sin(a) * 11;
-        d.tz = d.homeZ + Math.cos(a) * 11;
-        d.timer = 3.5 + Math.random() * 5;
-      }
-      const gx = d.tx - d.x;
-      const gz = d.tz - d.z;
-      const gd = Math.hypot(gx, gz);
-      if (gd > 0.6) {
-        const heading = Math.atan2(gx, gz);
-        let diff = heading - d.yaw;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        d.yaw += diff * Math.min(1, dt * 1.8);
-        d.x += Math.sin(d.yaw) * 0.85 * dt;
-        d.z += Math.cos(d.yaw) * 0.85 * dt;
-      }
+    // Awareness ring: inside 24 m heads come up; inside 13 m they bolt.
+    d.alert = dist < 24 ? Math.min(1, d.alert + dt * 2.2) : Math.max(0, d.alert - dt * 0.8);
+    if (dist < 13 && d.state !== 'flee') {
+      d.state = 'flee';
+      d.timer = 2.6;
+      d.tx = d.x + (dx / (dist || 1)) * 34;
+      d.tz = d.z + (dz / (dist || 1)) * 34;
+      fled++;
     }
+    if (d.state === 'flee') {
+      const tx = d.tx - d.x, tz = d.tz - d.z;
+      const td = Math.hypot(tx, tz) || 1;
+      d.yaw = Math.atan2(tx, tz);
+      d.x += (tx / td) * 11.5 * dt;
+      d.z += (tz / td) * 11.5 * dt;
+      if (d.timer <= 0 || td < 2) { d.state = 'graze'; d.timer = 4 + Math.random() * 5; }
+    } else if (d.alert > 0.65 && dist < 24) {
+      d.state = 'alert';
+      d.yaw = Math.atan2(player.x - d.x, player.z - d.z);   // watch the courier
+    } else if (d.timer <= 0) {
+      // Amble toward a fresh patch, biased back toward the herd's home.
+      d.tx = d.x + (Math.random() - 0.5) * 22 + (d.homeX - d.x) * 0.25;
+      d.tz = d.z + (Math.random() - 0.5) * 22 + (d.homeZ - d.z) * 0.25;
+      d.timer = 5 + Math.random() * 6;
+      d.state = 'amble';
+    } else if (d.state === 'amble') {
+      const tx = d.tx - d.x, tz = d.tz - d.z;
+      const td = Math.hypot(tx, tz);
+      if (td < 0.8) d.state = 'graze';
+      else {
+        d.yaw = Math.atan2(tx, tz);
+        d.x += (tx / td) * 2.1 * dt;
+        d.z += (tz / td) * 2.1 * dt;
+      }
+    } else if (d.state === 'alert') {
+      d.state = 'graze';
+    }
+    d.x = Math.max(-124, Math.min(124, d.x));
+    d.z = Math.max(-124, Math.min(124, d.z));
+    if (heightAt(d.x, d.z) < 0.6) { d.x -= dx * dt; d.z -= dz * dt; }
   }
-  return bolted;
+  return fled;   // main.js uses this for a soft "deer bolt!" cue
 }
 
-// --- birds -----------------------------------------------------------------
-// Three loose flocks, each circling a thermal over lake, farm and bay.
-// A bird's bank follows its turn rate so wings tilt into the circle.
-const FLOCKS = [
-  { cx: 58, cz: 46, r: 26, h: 34, n: 7 },     // Mirror Lake
-  { cx: 40, cz: -58, r: 30, h: 38, n: 6 },    // Sunfield
-  { cx: -34, cz: 108, r: 34, h: 30, n: 5 },   // south bay
-  { cx: -6, cz: -6, r: 44, h: 46, n: 5 },     // high over the vale
-];
-
+// Birds circle thermals over the lake, farm, village and harbour, each
+// skein offset so the flock reads as a loose spiral, not a ring.
 export function makeBirds() {
-  const rand = seededRandom(5150);
+  const rnd = seededRandom(4242);
   const birds = [];
-  for (const flock of FLOCKS) {
-    for (let i = 0; i < flock.n; i++) {
+  const thermals = [[74, 38], [46, -66], [0, 16], [28, 100]];
+  for (const [cx, cz] of thermals) {
+    for (let i = 0; i < 6; i++) {
       birds.push({
-        cx: flock.cx + (rand() - 0.5) * 10,
-        cz: flock.cz + (rand() - 0.5) * 10,
-        r: flock.r * (0.75 + rand() * 0.5),
-        h: flock.h + (rand() - 0.5) * 8,
-        angle: rand() * Math.PI * 2,
-        speed: (0.11 + rand() * 0.07) * (rand() < 0.5 ? 1 : -1),
-        x: flock.cx,
-        y: flock.h,
-        z: flock.cz,
-        bank: 0,
-        seed: rand() * 20,
+        cx, cz, r: 12 + rnd() * 22, a: rnd() * 6.28,
+        speed: 0.12 + rnd() * 0.12, h: 26 + rnd() * 16,
+        x: cx, y: 30, z: cz, seed: rnd() * 20, bank: 0,
       });
     }
   }
@@ -249,38 +152,27 @@ export function makeBirds() {
 
 export function updateBirds(birds, dt, t) {
   for (const b of birds) {
-    b.angle += b.speed * dt;
-    // The whole thermal drifts slowly, so flocks tour the vale.
-    const driftX = Math.sin(t * 0.013 + b.seed) * 14;
-    const driftZ = Math.cos(t * 0.011 + b.seed * 1.3) * 14;
-    b.x = b.cx + driftX + Math.sin(b.angle) * b.r;
-    b.z = b.cz + driftZ + Math.cos(b.angle) * b.r;
-    b.y = b.h + Math.sin(t * 0.6 + b.seed * 3) * 2.4;
-    b.bank = Math.max(-1, Math.min(1, b.speed * 4.5));
+    b.a += b.speed * dt;
+    const wobble = Math.sin(t * 0.5 + b.seed) * 2.2;
+    b.x = b.cx + Math.cos(b.a) * (b.r + wobble);
+    b.z = b.cz + Math.sin(b.a) * (b.r + wobble);
+    b.y = b.h + Math.sin(t * 0.7 + b.seed) * 2.4;
+    b.bank = Math.sin(b.a) * 0.4;   // renderer tilts wings into the turn
   }
 }
 
-// --- fireflies ---------------------------------------------------------------
-// Spawned around the courier at night; the main loop integrates and
-// fades them. Capped so a long night never floods the particle list.
+// Fireflies drift near the player after dark, pulsing as they go;
+// chimney smoke by day shares the same particle pool in main.js.
 export function spawnFireflies(particles, player, dt) {
-  if (particles.length > 260) return;
-  if (Math.random() > dt * 7) return;
-  const a = Math.random() * Math.PI * 2;
-  const r = 3 + Math.random() * 13;
-  const x = player.x + Math.sin(a) * r;
-  const z = player.z + Math.cos(a) * r;
-  particles.push({
-    x,
-    z,
-    y: heightAt(x, z) + 0.7 + Math.random() * 2.2,
-    vx: (Math.random() - 0.5) * 0.5,
-    vy: 0.12 + Math.random() * 0.25,
-    vz: (Math.random() - 0.5) * 0.5,
-    life: 2.6 + Math.random() * 2.4,
-    size: 0.55 + Math.random() * 0.4,
-    color: '#ffe98a',
-    kind: 'firefly',
-    seed: Math.random() * 20,
-  });
+  if (Math.random() < dt * 7 && particles.length < 260) {
+    const a = Math.random() * 6.28, r = 4 + Math.random() * 20;
+    const x = player.x + Math.cos(a) * r, z = player.z + Math.sin(a) * r;
+    particles.push({
+      x, z, y: heightAt(x, z) + 0.8 + Math.random() * 2,
+      vx: (Math.random() - 0.5) * 0.7, vy: Math.random() * 0.35,
+      vz: (Math.random() - 0.5) * 0.7,
+      life: 2.5 + Math.random() * 2.5, size: 0.55,
+      color: '#ffe98a', kind: 'firefly', seed: Math.random() * 9,
+    });
+  }
 }
